@@ -1,11 +1,16 @@
 //! Provider-agnostic agent loop: context.jsonl state, wire adapters,
-//! blocking HTTP via ureq, and bash execution.
+//! blocking HTTP via ureq, file-backed bash execution, and automatic
+//! context compaction.
+//!
+//! Every model-visible text lives under `prompts/` and is loaded with
+//! `include_str!`; nothing the model sees is written in this file.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -13,8 +18,78 @@ use serde_json::{json, Value};
 
 use crate::config::{Config, ResolvedModel, Wire};
 
-/// Tool output is truncated to this many characters before it re-enters context.
-pub const MAX_TOOL_OUTPUT_CHARS: usize = 64_000;
+// ---------------------------------------------------------------------------
+// Prompts (the only place model-visible text enters the binary)
+// ---------------------------------------------------------------------------
+
+/// The system prompt: the measured bare-accurate text, byte for byte.
+pub const SYSTEM_PROMPT: &str = include_str!("../prompts/system.md");
+/// First-user-message environment block template (placeholders filled in).
+pub const ENVIRONMENT_TEMPLATE: &str = include_str!("../prompts/environment.md");
+/// Harness notes (user text the model sees), in `[key]` sections.
+pub const NOTES: &str = include_str!("../prompts/notes.md");
+/// Tool schemas (bash, view_image, ask_user).
+pub const TOOLS_JSON: &str = include_str!("../prompts/tools.json");
+
+/// Compaction texts, ported from Freehand's runtime/compaction.py
+/// (adapted from pi-mono, MIT — see THIRD_PARTY_NOTICES.md).
+pub const COMPACT_SYSTEM: &str = include_str!("../prompts/compaction/system.md");
+pub const COMPACT_FORMAT: &str = include_str!("../prompts/compaction/format.md");
+pub const COMPACT_SPLIT_FORMAT: &str = include_str!("../prompts/compaction/split_format.md");
+pub const COMPACT_PREFIX: &str = include_str!("../prompts/compaction/prefix.md");
+pub const COMPACT_SUFFIX: &str = include_str!("../prompts/compaction/suffix.md");
+
+/// Tool output is cut in the middle above this many characters.
+pub const TOOL_OUTPUT_MAX_CHARS: usize = 40_000;
+/// Default seconds before a bash command is killed.
+pub const DEFAULT_BASH_TIMEOUT_S: u64 = 120;
+/// Default cap on a whole provider reply.
+pub const DEFAULT_REQUEST_TIMEOUT_S: u64 = 1800;
+/// HTTP request retries (connection errors, 429, 5xx).
+pub const REQUEST_MAX_RETRIES: u32 = 4;
+/// Delay between empty-reply retries, seconds.
+const RETRY_DELAY_S: f64 = 0.2;
+/// Base delay for connection retries, seconds.
+const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
+
+/// A harness note by key, with `{placeholder}` substitutions applied.
+pub fn harness_note(key: &str, subs: &[(&str, &str)]) -> String {
+    static PARSED: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let sections = PARSED.get_or_init(|| {
+        let mut out = Vec::new();
+        let mut current: Option<(String, Vec<&str>)> = None;
+        for line in NOTES.lines() {
+            if line.starts_with('[') && line.ends_with(']') && !line[1..line.len() - 1].contains(' ') {
+                if let Some((k, lines)) = current.take() {
+                    out.push((k, lines.join("\n").trim_end_matches('\n').to_string()));
+                }
+                current = Some((line[1..line.len() - 1].to_string(), Vec::new()));
+            } else if let Some((_, lines)) = current.as_mut() {
+                lines.push(line);
+            }
+        }
+        if let Some((k, lines)) = current {
+            out.push((k, lines.join("\n").trim_end_matches('\n').to_string()));
+        }
+        out
+    });
+    let text = sections
+        .iter()
+        .find(|(k, _)| k == key)
+        .unwrap_or_else(|| panic!("note '{key}' missing from prompts/notes.md"))
+        .1
+        .clone();
+    let mut out = text;
+    for (k, v) in subs {
+        out = out.replace(k, v);
+    }
+    out
+}
+
+/// The note added when a reply is cut off by the output limit.
+pub fn cut_off_note() -> String {
+    harness_note("cut_off", &[("{details}", "{\"reason\": \"length\"}")])
+}
 
 // ---------------------------------------------------------------------------
 // Context messages (normalized, JSONL on disk)
@@ -39,104 +114,261 @@ fn default_tool_call_type() -> String {
     "function".into()
 }
 
+/// One content part of a message: text, or an image (base64 payload).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Part {
+    Text { text: String },
+    Image { mime: String, data: String },
+}
+
+/// Message content: a plain string, or a list of parts (text + images).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum Content {
+    Text(String),
+    Parts(Vec<Part>),
+}
+
+impl Content {
+    /// The text of the content, with image parts skipped.
+    pub fn text(&self) -> String {
+        match self {
+            Content::Text(s) => s.clone(),
+            Content::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text { text } => Some(text.as_str()),
+                    Part::Image { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     /// "system" | "user" | "assistant" | "tool"
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<Content>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// The model's reasoning for an assistant message (qwen-style models
+    /// expect it back on later requests; kept in context.jsonl).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl Message {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: "system".into(), content: Some(content.into()), tool_calls: None, tool_call_id: None }
+        Self { role: "system".into(), content: Some(Content::Text(content.into())), tool_calls: None, tool_call_id: None, reasoning_content: None }
     }
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user".into(), content: Some(content.into()), tool_calls: None, tool_call_id: None }
+        Self { role: "user".into(), content: Some(Content::Text(content.into())), tool_calls: None, tool_call_id: None, reasoning_content: None }
+    }
+    pub fn user_parts(parts: Vec<Part>) -> Self {
+        Self { role: "user".into(), content: Some(Content::Parts(parts)), tool_calls: None, tool_call_id: None, reasoning_content: None }
     }
     pub fn assistant(content: Option<String>, tool_calls: Option<Vec<ToolCall>>) -> Self {
-        Self { role: "assistant".into(), content, tool_calls, tool_call_id: None }
+        Self { role: "assistant".into(), content: content.map(Content::Text), tool_calls, tool_call_id: None, reasoning_content: None }
     }
     pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self { role: "tool".into(), content: Some(content.into()), tool_calls: None, tool_call_id: Some(tool_call_id.into()) }
+        Self { role: "tool".into(), content: Some(Content::Text(content.into())), tool_calls: None, tool_call_id: Some(tool_call_id.into()), reasoning_content: None }
+    }
+    /// The message's text content ("" when it has none).
+    pub fn text(&self) -> String {
+        self.content.as_ref().map(|c| c.text()).unwrap_or_default()
     }
 }
 
 /// Normalized outcome of one provider response.
 #[derive(Debug, Clone, PartialEq)]
-pub enum TurnOutput {
-    TextChunk(String),
-    ToolCall(ToolCall),
-    Done,
+pub struct ParsedTurn {
+    pub text: Option<String>,
+    /// `reasoning_content` of an assistant message, kept for the next request.
+    pub reasoning: Option<String>,
+    pub calls: Vec<ToolCall>,
+    /// finish_reason "length" (openai) / stop_reason "max_tokens" (anthropic).
+    pub cut_off: bool,
 }
 
 // ---------------------------------------------------------------------------
-// Tool schemas (only ever `bash`, plus `ask_user` under ACP elicitation)
+// Tool schemas (from prompts/tools.json)
 // ---------------------------------------------------------------------------
 
-pub fn bash_tool() -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "description": "Run a shell command via `bash -c` in the working directory. Returns combined stdout+stderr and the exit code.",
-            "parameters": {
-                "type": "object",
-                "properties": { "command": { "type": "string", "description": "Shell command to run." } },
-                "required": ["command"]
-            }
-        }
-    })
+fn tool_specs() -> &'static Vec<Value> {
+    static SPECS: OnceLock<Vec<Value>> = OnceLock::new();
+    SPECS.get_or_init(|| serde_json::from_str(TOOLS_JSON).expect("prompts/tools.json must be valid JSON"))
 }
 
-pub fn ask_user_tool() -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": "ask_user",
-            "description": "Ask the user a question and wait for their answer. Only available when the client supports form elicitation.",
-            "parameters": {
-                "type": "object",
-                "properties": { "question": { "type": "string", "description": "The question to ask." } },
-                "required": ["question"]
-            }
+pub fn tool_by_name(name: &str) -> Option<Value> {
+    tool_specs()
+        .iter()
+        .find(|t| t["function"]["name"].as_str() == Some(name))
+        .cloned()
+}
+
+// ---------------------------------------------------------------------------
+// The environment block (first user message)
+// ---------------------------------------------------------------------------
+
+fn os_description() -> String {
+    let system = match std::env::consts::OS {
+        "linux" => "Linux",
+        "macos" => "macOS",
+        other => other,
+    };
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let machine = std::env::consts::ARCH;
+    if release.is_empty() {
+        format!("{system} ({machine})")
+    } else {
+        format!("{system} {release} ({machine})")
+    }
+}
+
+fn civil_date(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y0 + 1 } else { y0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn git_root(cwd: &Path) -> Option<PathBuf> {
+    let mut cur = Some(cwd.to_path_buf());
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return Some(d);
         }
-    })
+        cur = d.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
+/// The first user message: the environment block, then the task.
+pub fn environment_block(cwd: &Path, session_path: &Path, task: &str) -> String {
+    let git = match git_root(cwd) {
+        Some(root) => format!("git repository: {}\n", root.display()),
+        None => String::new(),
+    };
+    let mut out = ENVIRONMENT_TEMPLATE.to_string();
+    out = out.replace("{cwd}", &cwd.display().to_string());
+    out = out.replace("{os}", &os_description());
+    out = out.replace("{date}", &civil_date(SystemTime::now()));
+    out = out.replace("{git}", &git);
+    out = out.replace("{transcript}", &session_path.display().to_string());
+    out = out.replace("{task}", task);
+    out
 }
 
 // ---------------------------------------------------------------------------
 // Wire adapters
 // ---------------------------------------------------------------------------
 
-/// Build the system prompt (kept minimal, <300 tokens).
-pub fn system_prompt(cwd: &Path, session_path: &Path, include_ask_user: bool) -> String {
-    let session = session_path.display();
-    let cwd = cwd.display();
-    let mut s = format!(
-        "You are tinyhand, a headless coding agent.\n\
-         Working directory: {cwd}\n\
-         Session context file: {session} (append-only JSONL of this conversation; \
-         you may inspect, summarize, or truncate it yourself via bash).\n\
-         Your sole execution tool is `bash` (runs `bash -c <command>` in the working directory).\n\
-         Agent Skills live in .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md \
-         (read them on demand with bash).\n\
-         `mcp-cli` is on $PATH for MCP servers: `mcp-cli` lists servers and tools, \
-         `mcp-cli info <server> <tool>` shows a schema, `mcp-cli grep <pattern>` searches, \
-         `mcp-cli call <server> <tool> [json]` invokes.\n\
-         When the task is complete, reply with a short summary and make no tool calls."
-    );
-    if include_ask_user {
-        s.push_str("\nYou also have `ask_user` to ask the user a question when blocked.");
+/// Whether earlier `reasoning_content` is sent back on assistant messages
+/// (Freehand's `_chat_sends_reasoning`, "auto": qwen[3-9]/qwq and the other
+/// models that expect their reasoning back during tool-call turns).
+pub fn sends_reasoning_auto(slug: &str) -> bool {
+    let low = slug.to_lowercase();
+    if low.starts_with("qwq") {
+        return true;
     }
-    s
+    if let Some(rest) = low.strip_prefix("qwen") {
+        if rest.chars().next().map_or(false, |c| ('3'..='9').contains(&c)) {
+            return true;
+        }
+    }
+    for p in ["deepseek-reasoner", "deepseek-v3.2", "deepseek-flash"] {
+        if low.starts_with(p) {
+            return true;
+        }
+    }
+    if let Some(rest) = low.strip_prefix("deepseek-") {
+        if rest.starts_with('r') && rest[1..].chars().next().map_or(false, |c| c.is_ascii_digit()) {
+            return true;
+        }
+        if rest.starts_with('v') {
+            if let Some(d) = rest[1..].chars().next() {
+                if ('4'..='9').contains(&d) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(rest) = low.strip_prefix("kimi-k") {
+        if rest.chars().next().map_or(false, |c| ('2'..='9').contains(&c)) {
+            return true;
+        }
+    }
+    if let Some(rest) = low.strip_prefix("glm-") {
+        if let Some(c) = rest.chars().next() {
+            if ('5'..='9').contains(&c) {
+                return true;
+            }
+            if c == '4' {
+                if let Some(d) = rest.chars().nth(1) {
+                    if ('5'..='9').contains(&d) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(rest) = low.strip_prefix("minimax-m") {
+        if rest.chars().next().map_or(false, |c| ('2'..='9').contains(&c)) {
+            return true;
+        }
+    }
+    false
 }
 
-/// OpenAI chat-completions request body.
+fn send_reasoning_enabled(model: &ResolvedModel) -> bool {
+    match model.send_reasoning.as_deref() {
+        Some("true") | Some("on") => true,
+        Some("false") | Some("off") => false,
+        _ => sends_reasoning_auto(&model.model_id),
+    }
+}
+
+fn content_to_openai(content: &Option<Content>) -> Value {
+    match content {
+        None => Value::Null,
+        Some(Content::Text(s)) => json!(s),
+        Some(Content::Parts(parts)) => Value::Array(
+            parts
+                .iter()
+                .map(|p| match p {
+                    Part::Text { text } => json!({ "type": "text", "text": text }),
+                    Part::Image { mime, data } => json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{mime};base64,{data}") },
+                    }),
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// OpenAI chat-completions request body, as measured: non-streamed,
+/// `reasoning_effort` and `max_tokens` when configured, earlier
+/// `reasoning_content` sent back when the model expects it.
 pub fn build_openai_request(model: &ResolvedModel, messages: &[Message], tools: &[Value]) -> Value {
+    let send_reasoning = send_reasoning_enabled(model);
     let mut msgs = Vec::new();
     for m in messages {
         match m.role.as_str() {
@@ -146,8 +378,17 @@ pub fn build_openai_request(model: &ResolvedModel, messages: &[Message], tools: 
                 "tool_call_id": m.tool_call_id,
                 "content": m.content,
             })),
-            _ => {
-                let mut msg = json!({ "role": m.role, "content": m.content });
+            "assistant" => {
+                let mut msg = json!({ "role": "assistant", "content": content_to_openai(&m.content) });
+                if msg["content"].is_null() {
+                    // Several OpenAI-compatible gateways reject null assistant content.
+                    msg["content"] = json!("");
+                }
+                if send_reasoning {
+                    if let Some(r) = &m.reasoning_content {
+                        msg["reasoning_content"] = json!(r);
+                    }
+                }
                 if let Some(calls) = &m.tool_calls {
                     msg["tool_calls"] = Value::Array(
                         calls
@@ -164,46 +405,78 @@ pub fn build_openai_request(model: &ResolvedModel, messages: &[Message], tools: 
                 }
                 msgs.push(msg);
             }
+            _ => msgs.push(json!({ "role": m.role, "content": content_to_openai(&m.content) })),
         }
     }
-    let mut body = json!({ "model": model.model_id, "messages": msgs });
+    let mut body = json!({ "model": model.model_id, "messages": msgs, "stream": false });
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools.to_vec());
+    }
+    if let Some(effort) = &model.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    if let Some(max) = model.max_output_tokens {
+        body["max_tokens"] = json!(max);
     }
     body
 }
 
-/// Normalize an OpenAI chat-completions response into turn outputs.
-pub fn parse_openai_response(v: &Value) -> Result<Vec<TurnOutput>, String> {
-    let msg = v["choices"][0]["message"]
+/// Normalize an OpenAI chat-completions response.
+pub fn parse_openai_response(v: &Value) -> Result<ParsedTurn, String> {
+    let choice = v["choices"]
+        .get(0)
+        .ok_or_else(|| format!("openai response missing choices[0]: {v}"))?;
+    let msg = choice["message"]
         .as_object()
         .ok_or_else(|| format!("openai response missing choices[0].message: {v}"))?;
-    let mut out = Vec::new();
-    if let Some(text) = msg.get("content").and_then(|c| c.as_str()) {
-        if !text.is_empty() {
-            out.push(TurnOutput::TextChunk(text.to_string()));
-        }
+    let mut text = msg.get("content").and_then(|c| c.as_str()).map(String::from);
+    if text.as_deref() == Some("") {
+        text = None;
     }
-    if let Some(calls) = msg.get("tool_calls").and_then(|t| t.as_array()) {
-        for c in calls {
-            let id = c["id"].as_str().unwrap_or("").to_string();
-            let name = c["function"]["name"].as_str().unwrap_or("").to_string();
-            let arguments = c["function"]["arguments"].as_str().unwrap_or("{}").to_string();
-            out.push(TurnOutput::ToolCall(ToolCall {
-                id,
+    let reasoning = msg.get("reasoning_content").and_then(|c| c.as_str()).map(String::from);
+    let mut calls = Vec::new();
+    if let Some(cs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
+        for c in cs {
+            calls.push(ToolCall {
+                id: c["id"].as_str().unwrap_or("").to_string(),
                 call_type: "function".into(),
-                function: FunctionCall { name, arguments },
-            }));
+                function: FunctionCall {
+                    name: c["function"]["name"].as_str().unwrap_or("").to_string(),
+                    arguments: c["function"]["arguments"].as_str().unwrap_or("{}").to_string(),
+                },
+            });
         }
     }
-    if out.is_empty() {
-        out.push(TurnOutput::Done);
+    Ok(ParsedTurn {
+        text,
+        reasoning,
+        calls,
+        cut_off: choice["finish_reason"].as_str() == Some("length"),
+    })
+}
+
+fn content_to_anthropic(content: &Option<Content>) -> Value {
+    match content {
+        None => json!(""),
+        Some(Content::Text(s)) => json!(s),
+        Some(Content::Parts(parts)) => Value::Array(
+            parts
+                .iter()
+                .map(|p| match p {
+                    Part::Text { text } => json!({ "type": "text", "text": text }),
+                    Part::Image { mime, data } => json!({
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": mime, "data": data },
+                    }),
+                })
+                .collect(),
+        ),
     }
-    Ok(out)
 }
 
 /// Anthropic messages request body. System messages are lifted into
 /// `system`; tool results become `user` messages with `tool_result` blocks.
+/// `max_tokens` is the configured value, or 16384 when unset.
 pub fn build_anthropic_request(model: &ResolvedModel, messages: &[Message], tools: &[Value]) -> Value {
     let mut system = String::new();
     let mut msgs = Vec::new();
@@ -213,7 +486,7 @@ pub fn build_anthropic_request(model: &ResolvedModel, messages: &[Message], tool
                 if !system.is_empty() {
                     system.push('\n');
                 }
-                system.push_str(m.content.as_deref().unwrap_or(""));
+                system.push_str(m.content.as_ref().map(|c| c.text()).as_deref().unwrap_or(""));
             }
             "tool" => {
                 // Merge consecutive tool results into one user message.
@@ -233,8 +506,22 @@ pub fn build_anthropic_request(model: &ResolvedModel, messages: &[Message], tool
             }
             "assistant" => {
                 let mut blocks = Vec::new();
-                if let Some(text) = &m.content {
-                    blocks.push(json!({ "type": "text", "text": text }));
+                if let Some(c) = &m.content {
+                    match c {
+                        Content::Text(t) if !t.is_empty() => blocks.push(json!({ "type": "text", "text": t })),
+                        Content::Parts(parts) => {
+                            for p in parts {
+                                match p {
+                                    Part::Text { text } => blocks.push(json!({ "type": "text", "text": text })),
+                                    Part::Image { mime, data } => blocks.push(json!({
+                                        "type": "image",
+                                        "source": { "type": "base64", "media_type": mime, "data": data },
+                                    })),
+                                }
+                            }
+                        }
+                        Content::Text(_) => {}
+                    }
                 }
                 if let Some(calls) = &m.tool_calls {
                     for c in calls {
@@ -245,12 +532,12 @@ pub fn build_anthropic_request(model: &ResolvedModel, messages: &[Message], tool
                 }
                 msgs.push(json!({ "role": "assistant", "content": blocks }));
             }
-            _ => msgs.push(json!({ "role": m.role, "content": m.content })),
+            _ => msgs.push(json!({ "role": m.role, "content": content_to_anthropic(&m.content) })),
         }
     }
     let mut body = json!({
         "model": model.model_id,
-        "max_tokens": 16384,
+        "max_tokens": model.max_output_tokens.unwrap_or(16384),
         "messages": msgs,
     });
     if !system.is_empty() {
@@ -273,34 +560,40 @@ pub fn build_anthropic_request(model: &ResolvedModel, messages: &[Message], tool
     body
 }
 
-/// Normalize an Anthropic messages response into turn outputs.
-pub fn parse_anthropic_response(v: &Value) -> Result<Vec<TurnOutput>, String> {
+/// Normalize an Anthropic messages response.
+pub fn parse_anthropic_response(v: &Value) -> Result<ParsedTurn, String> {
     let blocks = v["content"].as_array().ok_or_else(|| format!("anthropic response missing content: {v}"))?;
-    let mut out = Vec::new();
+    let mut text: Option<String> = None;
+    let mut calls = Vec::new();
     for b in blocks {
         match b["type"].as_str() {
             Some("text") => {
                 if let Some(t) = b["text"].as_str() {
                     if !t.is_empty() {
-                        out.push(TurnOutput::TextChunk(t.to_string()));
+                        match &mut text {
+                            Some(acc) => acc.push_str(t),
+                            None => text = Some(t.to_string()),
+                        }
                     }
                 }
             }
-            Some("tool_use") => out.push(TurnOutput::ToolCall(ToolCall {
+            Some("tool_use") => calls.push(ToolCall {
                 id: b["id"].as_str().unwrap_or("").to_string(),
                 call_type: "function".into(),
                 function: FunctionCall {
                     name: b["name"].as_str().unwrap_or("").to_string(),
                     arguments: serde_json::to_string(&b["input"]).unwrap_or_else(|_| "{}".into()),
                 },
-            })),
+            }),
             _ => {}
         }
     }
-    if out.is_empty() {
-        out.push(TurnOutput::Done);
-    }
-    Ok(out)
+    Ok(ParsedTurn {
+        text,
+        reasoning: None,
+        calls,
+        cut_off: v["stop_reason"].as_str() == Some("max_tokens"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +621,19 @@ pub fn append_message(path: &Path, msg: &Message) -> std::io::Result<()> {
     writeln!(f, "{}", serde_json::to_string(msg).unwrap())
 }
 
+/// Rewrite the whole transcript (used after compaction).
+pub fn write_context(path: &Path, msgs: &[Message]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut text = String::new();
+    for m in msgs {
+        text.push_str(&serde_json::to_string(m).unwrap());
+        text.push('\n');
+    }
+    std::fs::write(path, text)
+}
+
 /// Default session path: `<cwd>/.tinyhand/sessions/<id>.jsonl`.
 pub fn new_session_path(cwd: &Path) -> PathBuf {
     let nanos = SystemTime::now()
@@ -345,16 +651,31 @@ pub fn new_session_path(cwd: &Path) -> PathBuf {
         .join(format!("session-{nanos:x}-{rand:08x}.jsonl"))
 }
 
+/// The session's side directory: `<session stem>/` next to the transcript,
+/// holding `out/` (full bash outputs) and compaction archives.
+pub fn session_dir(session_path: &Path) -> PathBuf {
+    session_path.with_extension("")
+}
+
 // ---------------------------------------------------------------------------
-// bash execution
+// bash execution (Freehand's tool_bash: output to a file, process-group kill)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct BashResult {
-    /// Combined stdout+stderr.
+    /// Combined stdout+stderr as written to the output file.
     pub output: String,
-    /// Exit code, or `None` if killed by a signal.
+    /// Exit code, or `None` when killed by a signal.
     pub code: Option<i32>,
+    /// True when the timeout killed the process group.
+    pub killed: bool,
+    pub duration: std::time::Duration,
+}
+
+pub enum BashOutcome {
+    Done(BashResult),
+    /// Cancelled mid-run; the process group was killed.
+    Cancelled,
 }
 
 pub struct BashOptions<'a> {
@@ -371,95 +692,36 @@ pub struct BashOptions<'a> {
 #[derive(Clone)]
 pub struct ChildPid(pub u32);
 
-fn format_bash_result(r: &BashResult) -> String {
-    let mut out = r.output.clone();
-    if out.len() > MAX_TOOL_OUTPUT_CHARS {
-        // Cut on a char boundary so multi-byte UTF-8 at the cut cannot panic.
-        let mut cut = MAX_TOOL_OUTPUT_CHARS;
-        while cut > 0 && !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out = format!(
-            "{}\n... [truncated {} chars]",
-            &out[..cut],
-            r.output.len() - cut
-        );
+/// Cut `text` in the middle at `limit` characters, naming the full output
+/// file (Freehand's `truncate_middle`).
+pub fn truncate_middle(text: &str, limit: usize, full_path: Option<&str>) -> String {
+    let n = text.chars().count();
+    if limit == 0 || n <= limit {
+        return text.to_string();
     }
-    match r.code {
-        Some(0) => out,
-        Some(c) => format!("[exit code {c}]\n{out}"),
-        None => format!("[terminated by signal]\n{out}"),
-    }
+    let head = limit / 2;
+    let tail = limit - head;
+    let removed = n - head - tail;
+    let where_ = match full_path {
+        Some(p) => format!("; full output: {p}"),
+        None => String::new(),
+    };
+    let head_s: String = text.chars().take(head).collect();
+    let tail_s: String = text.chars().skip(n - tail).collect();
+    format!("{head_s}\n…[{removed} chars truncated{where_}]…\n{tail_s}")
 }
 
-/// Grace period after the shell exits to let the output pipe drain.
-/// A background process holding the pipe open (e.g. `cmd &`) must not
-/// make us wait for EOF forever.
-const PIPE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Create one pipe shared by the child's stdout and stderr so combined
-/// output keeps its real interleaving. Returns the parent's read end and
-/// a `Stdio` for the child's write end.
-/// Create a pipe with both ends close-on-exec atomically. On Linux this is
-/// `pipe2(O_CLOEXEC)`; elsewhere `pipe()` + `fcntl` (a tiny race window
-/// remains there, but fork+exec from other threads is not a thing we do).
-#[cfg(unix)]
-fn pipe_cloexec() -> std::io::Result<[i32; 2]> {
-    #[cfg(target_os = "linux")]
-    {
-        extern "C" {
-            fn pipe2(fds: *mut i32, flags: i32) -> i32;
-        }
-        const O_CLOEXEC: i32 = 0o2000000;
-        let mut fds = [0i32; 2];
-        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(fds)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        extern "C" {
-            fn pipe(fds: *mut i32) -> i32;
-            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        }
-        const F_SETFD: i32 = 2;
-        const FD_CLOEXEC: i32 = 1;
-        let mut fds = [0i32; 2];
-        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        for fd in fds {
-            unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
-        }
-        Ok(fds)
-    }
-}
-
-#[cfg(unix)]
-fn make_merged_pipe() -> std::io::Result<(std::fs::File, Stdio, Stdio)> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    extern "C" {
-        fn dup(fd: i32) -> i32;
-    }
-    let fds = pipe_cloexec()?;
-    // dup preserves FD_CLOEXEC; std clears it on the child's copy.
-    let write_dup = unsafe { dup(fds[1]) };
-    if write_dup < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    unsafe {
-        let read_file = std::fs::File::from_raw_fd(fds[0]);
-        let stdout_stdio = Stdio::from(OwnedFd::from_raw_fd(write_dup));
-        let stderr_stdio = Stdio::from(OwnedFd::from_raw_fd(fds[1]));
-        Ok((read_file, stdout_stdio, stderr_stdio))
-    }
-}
-
-/// Run `command` with `bash -c` in `cwd`, capturing combined output.
-/// When `opts.sandbox` is set, self-re-execs `tinyhand __exec` so the
-/// command runs under the nono capability sandbox (M3).
-pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Result<BashResult> {
+/// Run `command` with `bash -c` in `cwd`, writing combined output to
+/// `outfile`, killing the process group after `timeout_s`. When
+/// `opts.sandbox` is set, self-re-execs `tinyhand __exec` so the command
+/// runs under the nono capability sandbox (M3).
+pub fn exec_bash(
+    cwd: &Path,
+    command: &str,
+    timeout_s: u64,
+    outfile: &Path,
+    opts: BashOptions,
+) -> std::io::Result<BashOutcome> {
     let shell = std::env::var("TINYHAND_SHELL").unwrap_or_else(|_| "bash".into());
     let mut cmd = if opts.sandbox {
         let exe = std::env::current_exe()?;
@@ -474,93 +736,32 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
         c.arg("-c").arg(command);
         c
     };
-    // One pipe for stdout+stderr on unix so output interleaves as it happened.
-    #[cfg(unix)]
-    let (merged_reader, stdout_stdio, stderr_stdio) = {
-        let (read_file, out, err) = make_merged_pipe()?;
-        (Some(read_file), out, err)
-    };
-    #[cfg(not(unix))]
-    let (merged_reader, stdout_stdio, stderr_stdio) = (None, Stdio::piped(), Stdio::piped());
 
+    if let Some(parent) = outfile.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::File::create(outfile)?;
+    // The command line is echoed into the file (and stripped from the result).
+    writeln!(file, "$ {command}")?;
+    let err_file = file.try_clone()?;
     cmd.current_dir(cwd)
-       .stdin(Stdio::null())
-       .stdout(stdout_stdio)
-       .stderr(stderr_stdio);
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(file))
+        .stderr(Stdio::from(err_file));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0); // own process group, so cancel can kill the whole tree
+        cmd.process_group(0); // own process group, so timeout/cancel kills the whole tree
     }
 
     let mut child = cmd.spawn()?;
-    // Drop the Command so the parent's copies of the pipe write ends close;
-    // otherwise EOF never arrives and every command pays the full grace.
-    drop(cmd);
     let pid = child.id();
     *opts.child_slot.lock().unwrap() = Some(ChildPid(pid));
+    let start = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(timeout_s);
 
-    // Reader threads append into a shared buffer; a completion counter lets
-    // us stop waiting after PIPE_GRACE even if a background process still
-    // holds the pipe open (it keeps running; we just return what we have).
-    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let done = Arc::new((Mutex::new(0u32), std::sync::Condvar::new()));
-    // Once exec_bash returns past the grace period, readers keep draining
-    // the pipe (so a background writer never blocks) but discard the data.
-    let collecting = Arc::new(AtomicBool::new(true));
-    let readers_expected = if merged_reader.is_some() { 1 } else { 2 };
-
-    #[cfg(unix)]
-    {
-        let mut reader = merged_reader.unwrap();
-        let buf2 = buf.clone();
-        let done2 = done.clone();
-        let collecting2 = collecting.clone();
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if collecting2.load(Ordering::Relaxed) {
-                            buf2.lock().unwrap().extend_from_slice(&chunk[..n]);
-                        }
-                    }
-                }
-            }
-            let (lock, cv) = &*done2;
-            *lock.lock().unwrap() += 1;
-            cv.notify_one();
-        });
-    }
-    #[cfg(not(unix))]
-    {
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        for mut pipe in [stdout, stderr].into_iter() {
-            let buf2 = buf.clone();
-            let done2 = done.clone();
-            let collecting2 = collecting.clone();
-            std::thread::spawn(move || {
-                let mut chunk = [0u8; 8192];
-                loop {
-                    match pipe.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if collecting2.load(Ordering::Relaxed) {
-                                buf2.lock().unwrap().extend_from_slice(&chunk[..n]);
-                            }
-                        }
-                    }
-                }
-                let (lock, cv) = &*done2;
-                *lock.lock().unwrap() += 1;
-                cv.notify_one();
-            });
-        }
-    }
-
-    // Poll for exit so cancellation can terminate the child's process group.
+    // Poll for exit so cancellation and the timeout can kill the group.
+    let mut killed = false;
     let status = loop {
         if opts.cancel.load(Ordering::Relaxed) {
             #[cfg(unix)]
@@ -569,36 +770,83 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
             }
             let _ = child.wait();
             *opts.child_slot.lock().unwrap() = None;
-            return Ok(BashResult { output: "[cancelled]".into(), code: None });
+            return Ok(BashOutcome::Cancelled);
         }
         if let Some(st) = child.try_wait()? {
             break st;
         }
+        if start.elapsed() >= timeout {
+            killed = true;
+            #[cfg(unix)]
+            unsafe {
+                libc_kill_pgid(pid);
+            }
+            break child.wait()?;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-
-    // Give the pipe a short grace period to drain, then return whatever was
-    // read (a background process may hold the write end open forever).
-    {
-        let (lock, cv) = &*done;
-        let start = std::time::Instant::now();
-        let mut guard = lock.lock().unwrap();
-        while *guard < readers_expected && start.elapsed() < PIPE_GRACE {
-            guard = cv
-                .wait_timeout_while(guard, std::time::Duration::from_millis(25), |c| *c < readers_expected)
-                .unwrap()
-                .0;
-        }
-    }
-    // Stop collecting: late writes from a lingering background process are
-    // drained (so its writes never block) but discarded.
-    collecting.store(false, Ordering::Relaxed);
-    let out = buf.lock().unwrap().clone();
+    let duration = start.elapsed();
     *opts.child_slot.lock().unwrap() = None;
-    Ok(BashResult {
-        output: String::from_utf8_lossy(&out).into_owned(),
-        code: status.code(),
-    })
+
+    // Read the output file back (a background process writing to it later
+    // cannot block us: the file is never a pipe).
+    let mut f = std::fs::File::open(outfile)?;
+    let size = f.metadata()?.len();
+    const BIG: u64 = 4_000_000;
+    let raw = if size <= BIG {
+        let mut buf = Vec::with_capacity(size as usize);
+        f.read_to_end(&mut buf)?;
+        buf
+    } else {
+        let mut buf = Vec::with_capacity(4_000_000);
+        f.read_exact(&mut buf)?;
+        buf.extend_from_slice(
+            format!(
+                "\n…[{} bytes omitted here; full output: {}]…\n",
+                size - BIG,
+                outfile.display()
+            )
+            .as_bytes(),
+        );
+        use std::io::Seek;
+        f.seek(std::io::SeekFrom::Start(size - 2_000_000))?;
+        let mut tail = Vec::with_capacity(2_000_000);
+        f.read_to_end(&mut tail)?;
+        buf.extend_from_slice(&tail);
+        buf
+    };
+    let mut text = String::from_utf8_lossy(&raw).into_owned();
+    let prefix = format!("$ {command}\n");
+    if text.starts_with(&prefix) {
+        text.drain(..prefix.len());
+    }
+    let code = status.code().or_else(|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal().map(|s| -(s as i32))
+        }
+        #[cfg(not(unix))]
+        None
+    });
+    Ok(BashOutcome::Done(BashResult { output: text, code, killed, duration }))
+}
+
+/// Format a bash result the way Freehand does: the (possibly middle-cut)
+/// output, then `[exit {rc}, {secs}s]` or `[killed after {N}s timeout]`.
+pub fn format_bash_result(r: &BashResult, timeout_s: u64, outfile: &Path) -> String {
+    let shown = truncate_middle(&r.output, TOOL_OUTPUT_MAX_CHARS, Some(&outfile.display().to_string()));
+    let tail = if r.killed {
+        format!("[killed after {timeout_s}s timeout]")
+    } else {
+        let rc = r.code.unwrap_or(-1);
+        format!("[exit {rc}, {:.1}s]", r.duration.as_secs_f64())
+    };
+    if shown.trim().is_empty() {
+        tail
+    } else {
+        format!("{}\n{tail}", shown.trim_end_matches('\n'))
+    }
 }
 
 /// Kill a process (and its group) by pid. Used by ACP session/cancel.
@@ -620,6 +868,357 @@ unsafe fn libc_kill_pgid(pid: u32) {
     unsafe {
         kill(-(pid as i32), 9);
     }
+}
+
+// ---------------------------------------------------------------------------
+// view_image (Freehand's: the image rides in a user message after the results)
+// ---------------------------------------------------------------------------
+
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(T[(n >> 6) as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(T[n as usize & 63] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Supported image MIME sniffed from the leading bytes, or "" (Freehand's
+/// `image_mime`: the extension is not evidence).
+pub fn image_mime(data: &[u8]) -> &'static str {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        ""
+    }
+}
+
+/// Image dimensions from the header, when it gives them (Freehand's
+/// `image_size`: PNG, GIF, JPEG).
+pub fn image_size(data: &[u8]) -> Option<(u32, u32)> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") && data.len() >= 24 {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        return Some((w, h));
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        if data.len() >= 10 {
+            let w = u16::from_le_bytes([data[6], data[7]]) as u32;
+            let h = u16::from_le_bytes([data[8], data[9]]) as u32;
+            return Some((w, h));
+        }
+        return None;
+    }
+    if data.starts_with(b"\xff\xd8\xff") {
+        let mut i = 2;
+        while i + 9 < data.len() && data[i] == 0xFF {
+            let marker = data[i + 1];
+            let length = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+            if (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC {
+                let h = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                let w = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
+                return Some((w, h));
+            }
+            i += 2 + length;
+        }
+    }
+    None
+}
+
+/// Largest image file accepted by view_image (Freehand's default).
+pub const IMAGE_MAX_BYTES: u64 = 4_000_000;
+
+/// 1234567 -> "1,234,567" (Python's {:,} grouping).
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Read an image for the model. Returns the tool result text and, when the
+/// image is valid, the part that rides in the follow-up user message.
+pub fn tool_view_image(cwd: &Path, raw: &str) -> (String, Option<Part>) {
+    let mut path = PathBuf::from(raw);
+    if raw == "~" || raw.starts_with("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            path = PathBuf::from(&home).join(raw.trim_start_matches("~/"));
+        }
+    }
+    if !path.is_absolute() {
+        path = cwd.join(path);
+    }
+    let data = match std::fs::read(&path) {
+        Ok(d) => d,
+        Err(e) => {
+            // Freehand: "view_image: cannot read {raw} ({strerror}); nothing is shown"
+            let msg = e.to_string();
+            let msg = msg.split(" (os error ").next().unwrap_or(&msg);
+            return (format!("view_image: cannot read {raw} ({msg}); nothing is shown"), None);
+        }
+    };
+    if data.len() as u64 > IMAGE_MAX_BYTES {
+        return (
+            format!(
+                "view_image: {raw} is {} bytes and the limit is {}; nothing is shown. \
+                 Save a smaller copy (lower resolution or JPEG) and view that.",
+                grouped(data.len()),
+                grouped(IMAGE_MAX_BYTES as usize)
+            ),
+            None,
+        );
+    }
+    let mime = image_mime(&data);
+    if mime.is_empty() {
+        return (format!("view_image: {raw} is not a PNG, JPEG, GIF or WebP image; nothing is shown"), None);
+    }
+    let dims = match image_size(&data) {
+        Some((w, h)) => format!(" ({w}x{h})"),
+        None => String::new(),
+    };
+    (
+        format!("Attached: {raw}{dims}. The image follows."),
+        Some(Part::Image { mime: mime.to_string(), data: base64_encode(&data) }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tool argument validation (Freehand's invalid_arguments texts)
+// ---------------------------------------------------------------------------
+
+fn required_args(name: &str) -> &'static [&'static str] {
+    match name {
+        "bash" => &["command"],
+        "view_image" => &["path"],
+        _ => &[],
+    }
+}
+
+/// Why a tool call cannot run as given, or None (Freehand's texts).
+pub fn invalid_arguments(name: &str, args: &Value) -> Option<String> {
+    if !args.is_object() {
+        return Some(format!("{name}: arguments must be a JSON object; nothing was run"));
+    }
+    let missing: Vec<&str> = required_args(name)
+        .iter()
+        .filter(|k| args.get(**k).and_then(|v| v.as_str()).unwrap_or("").is_empty() || args.get(**k).map(|v| !v.is_string()).unwrap_or(true))
+        .copied()
+        .collect();
+    if !missing.is_empty() {
+        let received = serde_json::to_string(args).unwrap_or_default();
+        let received: String = received.chars().take(500).collect();
+        return Some(format!(
+            "{name}: missing or invalid argument(s) {}; nothing was run. Received: {received}",
+            missing.join(", ")
+        ));
+    }
+    if name == "bash" {
+        if let Some(t) = args.get("timeout_s") {
+            let ok = t.is_number() || (t.is_string() && t.as_str().unwrap().trim().chars().all(|c| c.is_ascii_digit()) && !t.as_str().unwrap().trim().is_empty());
+            if !ok {
+                return Some("bash: timeout_s must be a number of seconds; nothing was run".into());
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Compaction (ported from Freehand's runtime/compaction.py; texts in
+// prompts/compaction/, attribution in THIRD_PARTY_NOTICES.md)
+// ---------------------------------------------------------------------------
+
+/// Character-based token estimate (Freehand's `estimate`): (chars + 3) / 4,
+/// ids excluded, images counted as 4800.
+pub fn estimate(value: &Value) -> usize {
+    fn chars(v: &Value) -> usize {
+        match v {
+            Value::String(s) => s.chars().count(),
+            Value::Array(a) => a.iter().map(chars).sum(),
+            Value::Object(o) => {
+                if let Some(t) = o.get("type").and_then(|t| t.as_str()) {
+                    if matches!(t, "image" | "image_url" | "input_image") {
+                        return 4800;
+                    }
+                }
+                o.iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "id" | "signature" | "encrypted_content" | "thought_signature"))
+                    .map(|(_, v)| chars(v))
+                    .sum()
+            }
+            _ => 0,
+        }
+    }
+    (chars(value) + 3) / 4
+}
+
+fn estimate_message(m: &Message) -> usize {
+    estimate(&serde_json::to_value(m).unwrap())
+}
+
+fn calls_and_results(m: &Message) -> (Vec<String>, Vec<String>) {
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    if m.role == "assistant" {
+        if let Some(cs) = &m.tool_calls {
+            calls.extend(cs.iter().map(|c| c.id.clone()));
+        }
+    }
+    if m.role == "tool" {
+        if let Some(id) = &m.tool_call_id {
+            results.push(id.clone());
+        }
+    }
+    (calls, results)
+}
+
+fn user_start(m: &Message) -> bool {
+    m.role == "user" && !m.text().starts_with("[harness]") && !m.text().starts_with(COMPACT_PREFIX)
+}
+
+/// Serialize a conversation for the summary prompt (Freehand's
+/// `serialize`: reasoning dropped, tool results cut to 2,000 chars).
+pub fn serialize_conversation(items: &[Message]) -> String {
+    let mut lines = Vec::new();
+    for m in items {
+        match m.role.as_str() {
+            "assistant" => {
+                if let Some(calls) = &m.tool_calls {
+                    for c in calls {
+                        lines.push(format!("[Assistant tool call]: {}({})", c.function.name, c.function.arguments));
+                    }
+                }
+                let t = m.text();
+                if !t.is_empty() {
+                    lines.push(format!("[Assistant]: {t}"));
+                }
+            }
+            "tool" => {
+                let mut out = m.text();
+                let n = out.chars().count();
+                if n > 2000 {
+                    let kept: String = out.chars().take(2000).collect();
+                    out = format!("{kept}\n[... {} more characters truncated]", n - 2000);
+                }
+                lines.push(format!("[Tool result]: {out}"));
+            }
+            _ => {
+                let t = m.text();
+                if !t.is_empty() {
+                    let role: String = match m.role.as_str() {
+                        "user" => "User".to_string(),
+                        other => {
+                            let mut c = other.chars();
+                            match c.next() {
+                                Some(f) => format!("{}{}", f.to_uppercase(), c.as_str()),
+                                None => String::new(),
+                            }
+                        }
+                    };
+                    lines.push(format!("[{role}]: {t}"));
+                }
+            }
+        }
+    }
+    lines.join("\n\n")
+}
+
+/// The summary request content (Freehand's `prompt`).
+pub fn compaction_prompt(items: &[Message], previous: &str, split: bool) -> String {
+    let mut result = format!("<conversation>\n{}\n</conversation>\n\n", serialize_conversation(items));
+    if !previous.is_empty() {
+        result += &format!("<previous-summary>\n{previous}\n</previous-summary>\n\n");
+    }
+    result += if split { COMPACT_SPLIT_FORMAT } else { COMPACT_FORMAT };
+    result
+}
+
+pub struct Prepared {
+    pub previous: String,
+    pub history: Vec<Message>,
+    pub prefix: Vec<Message>,
+    pub kept: Vec<Message>,
+}
+
+/// Choose the cut point (Freehand's `prepare`): keep the newest
+/// `keep_tokens` verbatim, cut at a user/assistant boundary, never between
+/// a tool call and its result.
+pub fn prepare(items: &[Message], keep_tokens: usize) -> Option<Prepared> {
+    let mut previous = String::new();
+    let mut start = 0;
+    if let Some(first) = items.first() {
+        let t = first.text();
+        if t.starts_with(COMPACT_PREFIX) && t.ends_with(COMPACT_SUFFIX) {
+            start = 1;
+            previous = t[COMPACT_PREFIX.len()..t.len() - COMPACT_SUFFIX.len()].to_string();
+        }
+    }
+    let mut pending: HashSet<String> = HashSet::new();
+    let mut valid = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let (calls, results) = calls_and_results(item);
+        let before = if i > 0 { Some(&items[i - 1]) } else { None };
+        let assistant = item.role == "assistant";
+        let continuation = before.map(|b| b.role == "assistant").unwrap_or(false);
+        if i >= start && pending.is_empty() && results.is_empty() && (user_start(item) || (assistant && !continuation)) {
+            valid.push(i);
+        }
+        pending.extend(calls);
+        for r in &results {
+            pending.remove(r);
+        }
+    }
+    if !pending.is_empty() {
+        return None;
+    }
+    let mut total = 0;
+    let mut target = items.len();
+    for i in (start..items.len()).rev() {
+        total += estimate_message(&items[i]);
+        target = i;
+        if total >= keep_tokens {
+            break;
+        }
+    }
+    let candidates: Vec<usize> = valid.into_iter().filter(|i| start < *i && *i <= target).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let cut = *candidates.last().unwrap();
+    let turn_start = (start..=cut).rev().find(|i| user_start(&items[*i])).unwrap_or(start);
+    let split = !user_start(&items[cut]) && turn_start < cut;
+    Some(Prepared {
+        previous,
+        history: items[start..if split { turn_start } else { cut }].to_vec(),
+        prefix: if split { items[turn_start..cut].to_vec() } else { Vec::new() },
+        kept: items[cut..].to_vec(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -647,11 +1246,21 @@ pub struct Agent {
     pub include_ask_user: bool,
     cancel: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<ChildPid>>>,
+    bash_calls: usize,
 }
 
 impl Agent {
     pub fn new(config: Config, model: ResolvedModel, session_path: PathBuf, cwd: PathBuf) -> Self {
-        Self { config, model, session_path, cwd, include_ask_user: false, cancel: Arc::new(AtomicBool::new(false)), child_slot: Arc::new(Mutex::new(None)) }
+        Self {
+            config,
+            model,
+            session_path,
+            cwd,
+            include_ask_user: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            child_slot: Arc::new(Mutex::new(None)),
+            bash_calls: 0,
+        }
     }
 
     #[allow(dead_code)]
@@ -676,26 +1285,57 @@ impl Agent {
         self.child_slot = slot;
     }
 
+    /// The system prompt: the measured text (or the config's override),
+    /// with the tools line extended under ACP form elicitation (the line is
+    /// rebuilt from the registered tool schemas, so no prompt text lives
+    /// here).
+    pub fn system_prompt(&self) -> Result<String, String> {
+        let base = match self.config.system_prompt_override()? {
+            Some(s) => s,
+            None => SYSTEM_PROMPT.to_string(),
+        };
+        if !self.include_ask_user {
+            return Ok(base);
+        }
+        let names: Vec<String> = self
+            .tools()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+            .collect();
+        let line = format!("Tools: {}.", names.join(", "));
+        let mut out = String::new();
+        for l in base.lines() {
+            if l.starts_with("Tools:") {
+                out.push_str(&line);
+            } else {
+                out.push_str(l);
+            }
+            out.push('\n');
+        }
+        Ok(out)
+    }
+
     fn tools(&self) -> Vec<Value> {
-        let mut t = vec![bash_tool()];
+        let mut t = vec![
+            tool_by_name("bash").expect("bash tool schema"),
+            tool_by_name("view_image").expect("view_image tool schema"),
+        ];
         if self.include_ask_user {
-            t.push(ask_user_tool());
+            t.push(tool_by_name("ask_user").expect("ask_user tool schema"));
         }
         t
     }
 
-    /// One LLM round-trip: send context, get normalized turn outputs.
-    fn request_turn(&self, messages: &[Message]) -> Result<Vec<TurnOutput>, String> {
-        let tools = self.tools();
-        let (body, parse): (Value, fn(&Value) -> Result<Vec<TurnOutput>, String>) = match self.model.wire {
-            Wire::Openai => (
-                build_openai_request(&self.model, messages, &tools),
-                parse_openai_response as fn(&Value) -> Result<Vec<TurnOutput>, String>,
-            ),
-            Wire::Anthropic => (build_anthropic_request(&self.model, messages, &tools), parse_anthropic_response),
-        };
+    fn request_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.config.request_timeout_s.unwrap_or(DEFAULT_REQUEST_TIMEOUT_S))
+    }
+
+    /// One HTTP round-trip. The error tuple is (retryable, message,
+    /// Retry-After seconds when the server sent one).
+    fn send_once(&self, body: &Value) -> Result<Value, (bool, String, Option<f64>)> {
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(600)))
+            .timeout_global(Some(self.request_timeout()))
+            .http_status_as_error(false)
             .build()
             .new_agent();
         let mut req = agent.post(&self.model.url).header("content-type", "application/json");
@@ -709,19 +1349,67 @@ impl Agent {
                 }
             }
         }
-        let mut resp = req
-            .send(serde_json::to_string(&body).unwrap())
-            .map_err(|e| format!("provider request failed: {e}"))?;
+        let mut resp = match req.send(serde_json::to_string(body).unwrap()) {
+            Ok(r) => r,
+            Err(e) => {
+                // Transport-level failure: the connection, not the service.
+                return Err((true, format!("provider request failed: {e}"), None));
+            }
+        };
         let status = resp.status().as_u16();
-        let text = resp
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| format!("cannot read provider response: {e}"))?;
-        if !(200..300).contains(&status) {
-            return Err(format!("provider returned HTTP {status}: {text}"));
+        let text = match resp.body_mut().read_to_string() {
+            Ok(t) => t,
+            Err(e) => return Err((false, format!("cannot read provider response: {e}"), None)),
+        };
+        if status == 429 || status >= 500 {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<f64>().ok());
+            return Err((true, format!("provider returned HTTP {status}: {text}"), retry_after));
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| format!("invalid provider JSON: {e}"))?;
-        parse(&v)
+        if !(200..300).contains(&status) {
+            return Err((false, format!("provider returned HTTP {status}: {text}"), None));
+        }
+        let v: Value =
+            serde_json::from_str(&text).map_err(|e| (false, format!("invalid provider JSON: {e}"), None))?;
+        Ok(v)
+    }
+
+    /// One LLM round-trip with Freehand's retry policy: 4 retries on
+    /// connection errors, 429 and 5xx, with backoff.
+    fn request_turn(&self, messages: &[Message]) -> Result<ParsedTurn, String> {
+        let tools = self.tools();
+        let (body, parse): (Value, fn(&Value) -> Result<ParsedTurn, String>) = match self.model.wire {
+            Wire::Openai => (
+                build_openai_request(&self.model, messages, &tools),
+                parse_openai_response as fn(&Value) -> Result<ParsedTurn, String>,
+            ),
+            Wire::Anthropic => (build_anthropic_request(&self.model, messages, &tools), parse_anthropic_response),
+        };
+        let mut attempt = 0u32;
+        loop {
+            match self.send_once(&body) {
+                Ok(v) => return parse(&v),
+                Err((retryable, msg, retry_after)) => {
+                    if !retryable || attempt >= REQUEST_MAX_RETRIES {
+                        return Err(msg);
+                    }
+                    // Freehand's policy: Retry-After when given, otherwise
+                    // exponential backoff (connection problems from 5 s).
+                    let wait = match retry_after {
+                        Some(r) => r,
+                        None if msg.starts_with("provider request failed") => {
+                            (CONNECTION_RETRY_DELAY_S * 2f64.powi((attempt.min(4)) as i32)).min(60.0)
+                        }
+                        None => 0.2 * 2f64.powi(attempt as i32) * jitter(),
+                    };
+                    std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+                    attempt += 1;
+                }
+            }
+        }
     }
 
     /// Run one turn: optional user prompt, then loop until the model stops
@@ -730,54 +1418,83 @@ impl Agent {
     /// cancelled mid-turn.
     pub fn run(&mut self, prompt: Option<&str>, fe: &mut dyn Frontend) -> Result<bool, String> {
         let mut messages = load_context(&self.session_path);
-        if messages.iter().all(|m| m.role != "system") {
-            let sys = Message::system(system_prompt(&self.cwd, &self.session_path, self.include_ask_user));
+        if messages.is_empty() {
+            // Fresh session: the system prompt carries nothing else; the
+            // environment goes in the first user message, followed by the task.
+            let sys = Message::system(self.system_prompt()?);
             append_message(&self.session_path, &sys).map_err(|e| e.to_string())?;
-            messages.insert(0, sys);
-        }
-        if let Some(p) = prompt {
+            messages.push(sys);
+            let task = prompt.unwrap_or("");
+            let text = environment_block(&self.cwd, &self.session_path, task);
+            let msg = Message::user(text);
+            append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
+            messages.push(msg);
+        } else if let Some(p) = prompt {
             let msg = Message::user(p);
             append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
             messages.push(msg);
         }
 
+        let mut empty_replies = 0usize;
         loop {
             if fe.is_cancelled() || self.cancel.load(Ordering::Relaxed) {
                 return Ok(false);
             }
-            let outputs = self.request_turn(&messages)?;
-
-            let mut text: Option<String> = None;
-            let mut calls: Vec<ToolCall> = Vec::new();
-            for o in outputs {
-                match o {
-                    TurnOutput::TextChunk(t) => match &mut text {
-                        Some(acc) => acc.push_str(&t),
-                        None => text = Some(t),
-                    },
-                    TurnOutput::ToolCall(c) => calls.push(c),
-                    TurnOutput::Done => {}
-                }
+            // Automatic compaction (Freehand's): before every model call.
+            if let Some(replaced) = self.maybe_compact(&messages) {
+                messages = replaced;
             }
-            if let Some(t) = &text {
+            let parsed = self.request_turn(&messages)?;
+
+            // An empty reply is retried, without adding anything to context.
+            if parsed.text.is_none() && parsed.calls.is_empty() {
+                empty_replies += 1;
+                if empty_replies >= 3 {
+                    return Err(
+                        "the model returned no assistant text or tool calls in 3 consecutive responses; \
+                         no final answer was received"
+                            .into(),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_secs_f64(RETRY_DELAY_S));
+                continue;
+            }
+            empty_replies = 0;
+
+            let mut calls = parsed.calls;
+            // A reply cut at the cap: drop any incomplete tool call.
+            if parsed.cut_off {
+                calls.retain(|c| {
+                    serde_json::from_str::<Value>(&c.function.arguments)
+                        .map_or(false, |a| invalid_arguments(&c.function.name, &a).is_none())
+                });
+            }
+            if let Some(t) = &parsed.text {
                 fe.on_text(t);
             }
+            let has_assistant = parsed.text.is_some() || !calls.is_empty();
+            if has_assistant {
+                let mut msg = Message::assistant(parsed.text.clone(), if calls.is_empty() { None } else { Some(calls.clone()) });
+                msg.reasoning_content = parsed.reasoning.clone();
+                append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
+                messages.push(msg);
+            }
+
             if calls.is_empty() {
-                if let Some(t) = text {
-                    append_message(&self.session_path, &Message::assistant(Some(t), None)).map_err(|e| e.to_string())?;
+                if parsed.cut_off {
+                    // A cut-off reply is not the model's decision to stop.
+                    let msg = Message::user(cut_off_note());
+                    append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
+                    messages.push(msg);
+                    continue;
                 }
                 return Ok(true);
             }
-            append_message(
-                &self.session_path,
-                &Message::assistant(text.clone(), Some(calls.clone())),
-            )
-            .map_err(|e| e.to_string())?;
-            messages.push(Message::assistant(text, Some(calls.clone())));
 
             // Every appended tool call must get a tool result, even when the
             // turn is cancelled mid-way: OpenAI/Anthropic-style APIs reject
             // assistant messages whose tool_calls lack results.
+            let mut shown_images: Vec<(String, Part)> = Vec::new();
             let mut cancelled = false;
             for call in &calls {
                 if cancelled || fe.is_cancelled() || self.cancel.load(Ordering::Relaxed) {
@@ -788,9 +1505,22 @@ impl Agent {
                     continue;
                 }
                 fe.on_tool_call(call);
-                let result_text = self.execute_tool(call, fe);
+                let result_text = self.execute_tool(call, fe, &mut shown_images);
                 fe.on_tool_result(call, &result_text);
                 let msg = Message::tool(call.id.clone(), result_text);
+                append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
+                messages.push(msg);
+            }
+            // Images asked for with view_image ride in a user message right
+            // after this turn's tool results (Freehand's layout).
+            for (raw, part) in shown_images {
+                let note = harness_note("view_image", &[("{path}", raw.as_str())]);
+                let msg = Message::user_parts(vec![Part::Text { text: note }, part]);
+                append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
+                messages.push(msg);
+            }
+            if parsed.cut_off {
+                let msg = Message::user(cut_off_note());
                 append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
                 messages.push(msg);
             }
@@ -800,13 +1530,33 @@ impl Agent {
         }
     }
 
-    fn execute_tool(&self, call: &ToolCall, fe: &mut dyn Frontend) -> String {
-        let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(json!({}));
-        match call.function.name.as_str() {
+    fn execute_tool(&mut self, call: &ToolCall, fe: &mut dyn Frontend, shown: &mut Vec<(String, Part)>) -> String {
+        let name = call.function.name.as_str();
+        let args: Value = match serde_json::from_str(&call.function.arguments) {
+            Ok(v) => v,
+            Err(e) => return format!("{name}: arguments are not valid JSON ({e})"),
+        };
+        if let Some(reason) = invalid_arguments(name, &args) {
+            return reason;
+        }
+        match name {
             "bash" => {
                 let command = args["command"].as_str().unwrap_or("");
-                if command.is_empty() {
-                    return "[exit code 1]\nbash: empty command".into();
+                let raw_timeout = args.get("timeout_s").filter(|v| !v.is_null());
+                let default_timeout = self.config.bash_timeout_s.unwrap_or(DEFAULT_BASH_TIMEOUT_S);
+                let timeout: i64 = match raw_timeout {
+                    None => default_timeout as i64,
+                    Some(v) => match timeout_number(v) {
+                        Some(t) => t,
+                        None => {
+                            let shown = serde_json::to_string(v).unwrap_or_default();
+                            let shown: String = shown.chars().take(200).collect();
+                            return format!("bash: timeout_s must be a number of seconds, got {shown}; the command was not run");
+                        }
+                    },
+                };
+                if timeout < 1 || timeout > 86400 {
+                    return format!("bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run");
                 }
                 let sandbox_requested =
                     std::env::var("TINYHAND_SANDBOX").map(|v| v == "1").unwrap_or(false);
@@ -822,16 +1572,29 @@ impl Agent {
                 let sandboxed = sandbox_requested;
                 #[cfg(not(feature = "sandbox"))]
                 let sandboxed = false;
+                self.bash_calls += 1;
+                let outfile = session_dir(&self.session_path)
+                    .join("out")
+                    .join(format!("{}.txt", self.bash_calls));
                 let opts = BashOptions {
                     sandbox: sandboxed,
                     strip_env: &self.config.api_key_envs(),
                     cancel: &self.cancel,
                     child_slot: &self.child_slot,
                 };
-                match exec_bash(&self.cwd, command, opts) {
-                    Ok(r) => format_bash_result(&r),
-                    Err(e) => format!("[exit code 127]\nfailed to spawn: {e}"),
+                match exec_bash(&self.cwd, command, timeout as u64, &outfile, opts) {
+                    Ok(BashOutcome::Done(r)) => format_bash_result(&r, timeout as u64, &outfile),
+                    Ok(BashOutcome::Cancelled) => "[cancelled]".into(),
+                    Err(e) => format!("bash: the tool call failed (IoError: {e})"),
                 }
+            }
+            "view_image" => {
+                let raw = args["path"].as_str().unwrap_or("");
+                let (result, part) = tool_view_image(&self.cwd, raw);
+                if let Some(part) = part {
+                    shown.push((raw.to_string(), part));
+                }
+                result
             }
             "ask_user" => {
                 let question = args["question"].as_str().unwrap_or("");
@@ -840,14 +1603,213 @@ impl Agent {
                     None => "[user did not respond; ask_user is unavailable]".into(),
                 }
             }
-            other => format!("[exit code 1]\nunknown tool '{other}' (only bash is available)"),
+            other => format!("unknown tool {other}"),
         }
     }
+
+    /// Automatic compaction, when enabled and over the threshold. Returns
+    /// the replacement message list (system + summary + kept), or None when
+    /// compaction is off, not due, or could not produce a smaller context.
+    fn maybe_compact(&self, messages: &[Message]) -> Option<Vec<Message>> {
+        let enabled = self.config.compaction.as_ref().and_then(|c| c.enabled).unwrap_or(true);
+        if !enabled {
+            return None;
+        }
+        let reserve = self.config.compaction.as_ref().and_then(|c| c.reserve_tokens).unwrap_or(16384);
+        let keep_recent = self.config.compaction.as_ref().and_then(|c| c.keep_recent_tokens).unwrap_or(20000);
+        let threshold = self.config.compaction.as_ref().and_then(|c| c.threshold_tokens);
+        let (system, items) = messages.split_first()?;
+        let tools = self.tools();
+        let before = estimate(&serde_json::to_value(system.content.clone()).unwrap())
+            + estimate(&Value::Array(tools.clone()))
+            + estimate(&serde_json::to_value(items).unwrap());
+        let limit = match (self.model.context_window, threshold) {
+            (Some(w), Some(t)) => Some(w.saturating_sub(reserve).min(t).max(1)),
+            (Some(w), None) => Some(w.saturating_sub(reserve).max(1)),
+            (None, Some(t)) => Some(t.max(1)),
+            (None, None) => return None,
+        }?;
+        if (before as u64) <= limit {
+            return None;
+        }
+        let prepared = prepare(items, keep_recent as usize)?;
+        // Summarize the older part; the retained messages stay verbatim.
+        let mut parts: Vec<String> = Vec::new();
+        let tasks: Vec<(Vec<Message>, String, bool)> = vec![
+            (prepared.history.clone(), prepared.previous.clone(), false),
+        ]
+        .into_iter()
+        .chain(if prepared.prefix.is_empty() {
+            Vec::new()
+        } else {
+            vec![(prepared.prefix.clone(), String::new(), true)]
+        })
+        .collect();
+        for (msgs, previous, split) in tasks {
+            if msgs.is_empty() && previous.is_empty() {
+                continue;
+            }
+            let content = compaction_prompt(&msgs, &previous, split);
+            let req = vec![Message::system(COMPACT_SYSTEM), Message::user(content)];
+            let cap = match self.summary_cap(&req) {
+                Some(c) => c,
+                None => return None, // not enough context space to generate a summary
+            };
+            let parsed = match self.request_turn_with_cap(&req, cap) {
+                Ok(p) => p,
+                Err(_) => return None, // keep the error out of model context
+            };
+            if parsed.cut_off || !parsed.calls.is_empty() {
+                return None;
+            }
+            let text = parsed.text.unwrap_or_default();
+            if text.trim().is_empty() {
+                return None;
+            }
+            parts.push(format!(
+                "{}{}",
+                if split { "## Current Task (Early Messages)\n" } else { "" },
+                text.trim()
+            ));
+        }
+        let summary = parts.join("\n\n");
+        if summary.is_empty() {
+            return None;
+        }
+        let head = Message::user(format!("{COMPACT_PREFIX}{summary}{COMPACT_SUFFIX}"));
+        let mut replacement = vec![system.clone(), head.clone()];
+        replacement.extend(prepared.kept.iter().cloned());
+        if estimate(&serde_json::to_value(&replacement[1..]).unwrap())
+            >= estimate(&serde_json::to_value(items).unwrap())
+        {
+            return None; // the summary would not reduce the context
+        }
+        // Archive the original transcript next to the session file, then
+        // rewrite it with the summary in place.
+        let dir = session_dir(&self.session_path);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut n = 1;
+        while dir.join(format!("compaction-{n:04}.json")).exists() {
+            n += 1;
+        }
+        let archive = dir.join(format!("compaction-{n:04}.json"));
+        if std::fs::write(&archive, serde_json::to_string_pretty(&Value::Array(
+            items.iter().map(|m| serde_json::to_value(m).unwrap()).collect::<Vec<_>>(),
+        )).unwrap()).is_err() {
+            return None;
+        }
+        if write_context(&self.session_path, &replacement).is_err() {
+            return None;
+        }
+        Some(replacement)
+    }
+
+    /// Cap on a summary request: the configured output cap, or 16384, never
+    /// more than the window leaves room for (Freehand's compact_context).
+    /// `None` when the window leaves no room at all.
+    fn summary_cap(&self, req: &[Message]) -> Option<u64> {
+        let base = self.model.max_output_tokens.unwrap_or(16384);
+        match self.model.context_window {
+            Some(window) => {
+                // The summary request carries no tools.
+                let used = estimate(&serde_json::to_value(req).unwrap());
+                let cap = (window as i64) - used as i64 - 1024;
+                if cap < 256 {
+                    return None;
+                }
+                Some(base.min(cap as u64))
+            }
+            None => Some(base),
+        }
+    }
+
+    /// A model call for a summary: no tools, capped output.
+    fn request_turn_with_cap(&self, messages: &[Message], cap: u64) -> Result<ParsedTurn, String> {
+        let mut model = self.model.clone();
+        model.max_output_tokens = Some(cap);
+        let (body, parse): (Value, fn(&Value) -> Result<ParsedTurn, String>) = match model.wire {
+            Wire::Openai => (build_openai_request(&model, messages, &[]), parse_openai_response),
+            Wire::Anthropic => (build_anthropic_request(&model, messages, &[]), parse_anthropic_response),
+        };
+        let mut attempt = 0u32;
+        loop {
+            match self.send_once(&body) {
+                Ok(v) => return parse(&v),
+                Err((retryable, msg, retry_after)) => {
+                    if !retryable || attempt >= REQUEST_MAX_RETRIES {
+                        return Err(msg);
+                    }
+                    let wait = retry_after.unwrap_or_else(|| 0.2 * 2f64.powi(attempt as i32) * jitter());
+                    std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+                    attempt += 1;
+                }
+            }
+        }
+    }
+}
+
+/// A cheap uniform(0.9, 1.1) jitter for retry backoff (Freehand's
+/// `random.uniform(0.9, 1.1)`).
+fn jitter() -> f64 {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let x = ((nanos % 1000) as f64) / 1000.0;
+    0.9 + 0.2 * x
+}
+
+/// Parse Freehand-style `timeout_s`: int(float(x)), numeric strings allowed.
+fn timeout_number(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    if let Some(f) = v.as_f64() {
+        return Some(f as i64);
+    }
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+            return t.parse().ok();
+        }
+        if let Ok(f) = t.parse::<f64>() {
+            return Some(f as i64);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The measured system prompt, copied byte for byte from
+    /// context-economics/bare/prompt-accurate.md (the test must not read
+    /// outside the repo).
+    const MEASURED_SYSTEM_PROMPT: &str = "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task is yours to manage. We do not restrict how you complete the task; your goal is to complete it as accurately as possible, giving it your best effort.\n\nTools: bash, view_image.\n\nWhen the task is done, reply without calling a tool: that reply ends the task, so say what was produced and where.\n";
+
+    #[test]
+    fn system_prompt_file_is_byte_identical_to_the_measured_text() {
+        assert_eq!(SYSTEM_PROMPT, MEASURED_SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn ask_user_extends_the_tools_line_only() {
+        let dir = std::env::temp_dir().join(format!("th-sysprompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = ResolvedModel {
+            alias: "m".into(), model_id: "mock".into(), wire: Wire::Openai,
+            url: "u".into(), api_key: None, reasoning_effort: None,
+            max_output_tokens: None, context_window: None, send_reasoning: None,
+        };
+        let mut agent = Agent::new(Config::default(), model, dir.join("s.jsonl"), dir.clone());
+        agent.include_ask_user = true;
+        let p = agent.system_prompt().unwrap();
+        assert!(p.contains("Tools: bash, view_image, ask_user.\n"), "{p}");
+        // Everything except the tools line is untouched.
+        let without_tools: Vec<&str> = p.lines().filter(|l| !l.starts_with("Tools:")).collect();
+        let expected: Vec<&str> = MEASURED_SYSTEM_PROMPT.lines().filter(|l| !l.starts_with("Tools:")).collect();
+        assert_eq!(without_tools, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn message_jsonl_roundtrip() {
@@ -874,6 +1836,12 @@ mod tests {
         assert_eq!(msgs[0].role, "system");
         assert_eq!(msgs[2].tool_calls.as_ref().unwrap()[0].function.name, "bash");
         assert_eq!(msgs[3].tool_call_id.as_deref(), Some("c1"));
+        // reasoning_content survives the round trip.
+        let mut a = msgs[2].clone();
+        a.reasoning_content = Some("thinking".into());
+        append_message(&path, &a).unwrap();
+        let msgs = load_context(&path);
+        assert_eq!(msgs[4].reasoning_content.as_deref(), Some("thinking"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -884,48 +1852,40 @@ mod tests {
                 "role": "assistant", "content": null,
                 "tool_calls": [{ "id": "call_1", "type": "function",
                     "function": { "name": "bash", "arguments": "{\"command\":\"pwd\"}" } }]
-            }}]
+            }, "finish_reason": "tool_calls" }]
         });
         let out = parse_openai_response(&v).unwrap();
-        assert_eq!(out.len(), 1);
-        match &out[0] {
-            TurnOutput::ToolCall(c) => {
-                assert_eq!(c.function.name, "bash");
-                assert_eq!(serde_json::from_str::<Value>(&c.function.arguments).unwrap()["command"], "pwd");
-            }
-            _ => panic!("expected tool call"),
-        }
+        assert_eq!(out.calls.len(), 1);
+        assert!(!out.cut_off);
+        assert_eq!(out.calls[0].function.name, "bash");
+        assert_eq!(serde_json::from_str::<Value>(&out.calls[0].function.arguments).unwrap()["command"], "pwd");
     }
 
     #[test]
-    fn parses_openai_text_response_as_done() {
-        let v = json!({ "choices": [{ "message": { "role": "assistant", "content": "all done" } }] });
+    fn parses_openai_length_as_cut_off() {
+        let v = json!({ "choices": [{ "message": { "role": "assistant", "content": "half" }, "finish_reason": "length" }] });
         let out = parse_openai_response(&v).unwrap();
-        assert!(matches!(out[0], TurnOutput::TextChunk(ref t) if t == "all done"));
+        assert!(out.cut_off);
+        assert_eq!(out.text.as_deref(), Some("half"));
     }
 
     #[test]
-    fn parses_anthropic_tool_use_response() {
+    fn parses_anthropic_max_tokens_as_cut_off() {
         let v = json!({
-            "content": [
-                { "type": "text", "text": "running it" },
-                { "type": "tool_use", "id": "tu_1", "name": "bash", "input": { "command": "ls" } }
-            ]
+            "content": [ { "type": "text", "text": "running it" } ],
+            "stop_reason": "max_tokens"
         });
         let out = parse_anthropic_response(&v).unwrap();
-        assert_eq!(out.len(), 2);
-        assert!(matches!(out[0], TurnOutput::TextChunk(_)));
-        match &out[1] {
-            TurnOutput::ToolCall(c) => assert_eq!(c.function.name, "bash"),
-            _ => panic!(),
-        }
+        assert!(out.cut_off);
+        assert_eq!(out.text.as_deref(), Some("running it"));
     }
 
     #[test]
-    fn anthropic_request_lifts_system_and_merges_tool_results() {
+    fn anthropic_request_lifts_system_and_uses_configured_max_tokens() {
         let model = ResolvedModel {
             alias: "m".into(), model_id: "claude-x".into(), wire: Wire::Anthropic,
-            url: "u".into(), api_key: None,
+            url: "u".into(), api_key: None, reasoning_effort: None,
+            max_output_tokens: Some(32768), context_window: None, send_reasoning: None,
         };
         let msgs = vec![
             Message::system("sys"),
@@ -936,46 +1896,276 @@ mod tests {
             }])),
             Message::tool("t1", "out"),
         ];
-        let body = build_anthropic_request(&model, &msgs, &[bash_tool()]);
+        let body = build_anthropic_request(&model, &msgs, &[tool_by_name("bash").unwrap()]);
         assert_eq!(body["system"], "sys");
-        assert_eq!(body["tools"][0]["name"], "bash");
-        assert!(body["tools"][0]["input_schema"].is_object());
+        assert_eq!(body["max_tokens"], 32768);
         let last = body["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(last["role"], "user");
         assert_eq!(last["content"][0]["type"], "tool_result");
-        assert_eq!(last["content"][0]["tool_use_id"], "t1");
+        // Without a configured cap the anthropic wire keeps 16384.
+        let mut model2 = model.clone();
+        model2.max_output_tokens = None;
+        let body = build_anthropic_request(&model2, &msgs, &[]);
+        assert_eq!(body["max_tokens"], 16384);
     }
 
     #[test]
-    fn exec_bash_captures_combined_output_and_exit_code() {
-        let dir = std::env::temp_dir();
+    fn openai_request_carries_the_measured_settings() {
+        let model = ResolvedModel {
+            alias: "q".into(), model_id: "qwen4-35b".into(), wire: Wire::Openai,
+            url: "u".into(), api_key: None,
+            reasoning_effort: Some("high".into()),
+            max_output_tokens: Some(32768),
+            context_window: Some(262144),
+            send_reasoning: None,
+        };
+        let msgs = vec![Message::system("sys"), Message::user("go")];
+        let body = build_openai_request(&model, &msgs, &[tool_by_name("bash").unwrap()]);
+        assert_eq!(body["reasoning_effort"], "high");
+        assert_eq!(body["max_tokens"], 32768);
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["tools"][0]["function"]["name"], "bash");
+    }
+
+    #[test]
+    fn reasoning_content_is_sent_back_for_qwen_models() {
+        assert!(sends_reasoning_auto("qwen4-35b-a3b-unsloth-ud-iq4_xs"));
+        assert!(sends_reasoning_auto("qwen3-30b"));
+        assert!(sends_reasoning_auto("qwq-32b"));
+        assert!(sends_reasoning_auto("deepseek-reasoner"));
+        assert!(sends_reasoning_auto("kimi-k2"));
+        assert!(!sends_reasoning_auto("qwen2-7b"));
+        assert!(!sends_reasoning_auto("gpt-6-astra"));
+        assert!(!sends_reasoning_auto("claude-sonnet-4-6"));
+
+        let model = ResolvedModel {
+            alias: "q".into(), model_id: "qwen4-35b".into(), wire: Wire::Openai,
+            url: "u".into(), api_key: None, reasoning_effort: None,
+            max_output_tokens: None, context_window: None, send_reasoning: None,
+        };
+        let mut assistant = Message::assistant(None, Some(vec![ToolCall {
+            id: "c1".into(), call_type: "function".into(),
+            function: FunctionCall { name: "bash".into(), arguments: "{}".into() },
+        }]));
+        assistant.reasoning_content = Some("let me think".into());
+        let body = build_openai_request(&model, &[assistant], &[]);
+        assert_eq!(body["messages"][0]["reasoning_content"], "let me think");
+        // A non-reasoning model does not get it back.
+        let mut plain = model.clone();
+        plain.model_id = "llama-3".into();
+        let body = build_openai_request(&plain, &[Message::assistant(None, None)], &[]);
+        assert!(body["messages"][0].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn environment_block_follows_the_reviewed_layout() {
+        let dir = std::env::temp_dir().join(format!("th-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let block = environment_block(&dir, &dir.join("s.jsonl"), "do the task");
+        assert!(block.starts_with("<context>\n<environment>\ncwd: "), "{block}");
+        assert!(block.contains("os: "), "{block}");
+        assert!(block.contains("shell: bash (commands run in bash -c)\n"), "{block}");
+        assert!(block.contains("date: "), "{block}");
+        assert!(block.contains("transcript: "), "{block}");
+        assert!(block.contains("skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md\n"), "{block}");
+        assert!(block.contains("mcp: run `mcp-cli` to list MCP servers and tools; `mcp-cli info|grep|call`\n"), "{block}");
+        assert!(block.ends_with("</context>\n\ndo the task\n"), "{block}");
+        // Not a git repository: no git line.
+        assert!(!block.contains("git repository:"), "{block}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cut_off_note_is_the_exact_harness_text() {
+        assert_eq!(
+            cut_off_note(),
+            "[harness] the model response was cut off: {\"reason\": \"length\"}"
+        );
+    }
+
+    #[test]
+    fn truncate_middle_cuts_in_the_middle_and_names_the_file() {
+        let text = "a".repeat(30_000) + &"b".repeat(30_000);
+        let out = truncate_middle(&text, 40_000, Some("/tmp/full.txt"));
+        assert!(out.contains("\n…[20000 chars truncated; full output: /tmp/full.txt]…\n"), "{out}");
+        assert!(out.starts_with(&"a".repeat(20_000)));
+        assert!(out.ends_with(&"b".repeat(20_000)));
+        // Short text passes through untouched.
+        assert_eq!(truncate_middle("short", 40_000, None), "short");
+    }
+
+    #[test]
+    fn exec_bash_writes_to_the_file_and_reports_exit_and_duration() {
+        let dir = std::env::temp_dir().join(format!("th-bash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outfile = dir.join("out/1.txt");
         let cancel = AtomicBool::new(false);
         let slot = Mutex::new(None);
-        let r = exec_bash(
+        let outcome = exec_bash(
             &dir,
             "echo out; echo err >&2; exit 3",
+            120,
+            &outfile,
             BashOptions { sandbox: false, strip_env: &[], cancel: &cancel, child_slot: &slot },
         )
         .unwrap();
-        assert_eq!(r.code, Some(3));
-        assert!(r.output.contains("out") && r.output.contains("err"));
-        let formatted = format_bash_result(&r);
-        assert!(formatted.contains("[exit code 3]"));
+        match outcome {
+            BashOutcome::Done(r) => {
+                assert_eq!(r.code, Some(3));
+                assert!(!r.killed);
+                assert!(r.output.contains("out") && r.output.contains("err"), "{}", r.output);
+                let formatted = format_bash_result(&r, 120, &outfile);
+                assert!(formatted.contains("[exit 3, "), "{formatted}");
+                assert!(formatted.ends_with("s]"), "{formatted}");
+            }
+            BashOutcome::Cancelled => panic!("should not be cancelled"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn exec_bash_truncates_huge_output() {
+    fn exec_bash_kills_the_process_group_on_timeout() {
+        let dir = std::env::temp_dir().join(format!("th-bash-to-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outfile = dir.join("out/1.txt");
         let cancel = AtomicBool::new(false);
         let slot = Mutex::new(None);
-        let r = exec_bash(
-            &std::env::temp_dir(),
-            "head -c 200000 /dev/zero | tr '\\0' 'x'",
+        let start = std::time::Instant::now();
+        let outcome = exec_bash(
+            &dir,
+            "sleep 30",
+            1,
+            &outfile,
             BashOptions { sandbox: false, strip_env: &[], cancel: &cancel, child_slot: &slot },
         )
         .unwrap();
-        let formatted = format_bash_result(&r);
-        assert!(formatted.contains("truncated"));
-        assert!(formatted.len() < MAX_TOOL_OUTPUT_CHARS + 200);
+        let elapsed = start.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(10), "timeout did not kill: {elapsed:?}");
+        match outcome {
+            BashOutcome::Done(r) => {
+                assert!(r.killed);
+                let formatted = format_bash_result(&r, 1, &outfile);
+                assert_eq!(formatted, "[killed after 1s timeout]");
+            }
+            BashOutcome::Cancelled => panic!("should be killed, not cancelled"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bash_timeout_s_validation_uses_freehands_texts() {
+        assert_eq!(timeout_number(&json!("5")), Some(5), "numeric strings are accepted");
+        assert_eq!(timeout_number(&json!("abc")), None);
+        // Freehand's invalid_arguments rejects a non-numeric timeout_s.
+        let args = json!({ "command": "ls", "timeout_s": "soon" });
+        assert_eq!(
+            invalid_arguments("bash", &args),
+            Some("bash: timeout_s must be a number of seconds; nothing was run".into())
+        );
+    }
+
+    #[test]
+    fn invalid_arguments_uses_freehands_texts() {
+        assert_eq!(
+            invalid_arguments("bash", &json!({})),
+            Some("bash: missing or invalid argument(s) command; nothing was run. Received: {}".into())
+        );
+        assert_eq!(
+            invalid_arguments("view_image", &json!({ "path": "x.png" })),
+            None
+        );
+        assert_eq!(
+            invalid_arguments("bash", &json!({ "command": "ls", "timeout_s": true })),
+            Some("bash: timeout_s must be a number of seconds; nothing was run".into())
+        );
+    }
+
+    #[test]
+    fn image_sniffing_and_sizes() {
+        // A minimal 1x1 PNG.
+        let png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        assert_eq!(image_mime(&png), "image/png");
+        assert_eq!(image_size(&png), Some((1, 1)));
+        assert_eq!(image_mime(b"GIF89a......"), "image/gif");
+        assert_eq!(image_mime(b"not an image"), "");
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn compaction_estimate_and_serialization() {
+        // (chars + 3) / 4, ids excluded, images 4800.
+        assert_eq!(estimate(&json!({ "content": "abcd" })), 1);
+        assert_eq!(estimate(&json!({ "id": "x".repeat(400), "content": "abcd" })), 1);
+        // An image counts as 4800 chars, so (4800 + 3) / 4 = 1200 tokens.
+        assert_eq!(estimate(&json!({ "type": "image", "data": "x".repeat(40000) })), 1200);
+
+        let items = vec![
+            Message::user("hello"),
+            Message::assistant(
+                None,
+                Some(vec![ToolCall {
+                    id: "c1".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "bash".into(), arguments: r#"{"command":"ls"}"#.into() },
+                }]),
+            ),
+            Message::tool("c1", "x".repeat(5000)),
+        ];
+        let s = serialize_conversation(&items);
+        assert!(s.contains("[User]: hello"), "{s}");
+        assert!(s.contains("[Assistant tool call]: bash({\"command\":\"ls\"})"), "{s}");
+        assert!(s.contains("[Tool result]: "), "{s}");
+        assert!(s.contains("[... 3000 more characters truncated]"), "{s}");
+        // The summary prompt wraps the conversation and ends with FORMAT.
+        let p = compaction_prompt(&items, "", false);
+        assert!(p.starts_with("<conversation>\n"), "{p}");
+        assert!(p.ends_with(COMPACT_FORMAT), "{p}");
+        let p = compaction_prompt(&items, "prev", true);
+        assert!(p.contains("<previous-summary>\nprev\n</previous-summary>"), "{p}");
+        assert!(p.ends_with(COMPACT_SPLIT_FORMAT), "{p}");
+    }
+
+    #[test]
+    fn prepare_keeps_the_newest_and_cuts_at_a_boundary() {
+        let mut items = vec![Message::user("first task")];
+        for i in 0..5 {
+            items.push(Message::assistant(
+                None,
+                Some(vec![ToolCall {
+                    id: format!("c{i}"),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "bash".into(), arguments: "{}".into() },
+                }]),
+            ));
+            items.push(Message::tool(format!("c{i}"), "y".repeat(4000)));
+            items.push(Message::user(format!("follow up {i}")));
+        }
+        let prepared = prepare(&items, 5000).expect("a cut point exists");
+        // Everything from the cut on is kept verbatim; the cut is a user
+        // start or a fresh assistant message (Freehand's valid boundaries).
+        assert!(!prepared.kept.is_empty());
+        assert!(user_start(&prepared.kept[0]) || prepared.kept[0].role == "assistant");
+        // The history ends where the kept part begins.
+        assert!(prepared.history.len() + prepared.prefix.len() + prepared.kept.len() <= items.len());
+        // A transcript with a pending tool call cannot be cut.
+        let dangling = vec![
+            Message::user("task"),
+            Message::assistant(
+                None,
+                Some(vec![ToolCall {
+                    id: "c9".into(),
+                    call_type: "function".into(),
+                    function: FunctionCall { name: "bash".into(), arguments: "{}".into() },
+                }]),
+            ),
+        ];
+        assert!(prepare(&dangling, 10).is_none());
     }
 
     /// Minimal in-process OpenAI-compatible mock for loop-level tests.
@@ -1035,65 +2225,7 @@ mod tests {
     }
 
     #[test]
-    fn format_bash_result_cuts_on_char_boundary() {
-        // 63,999 ASCII bytes then a 2-byte char: cutting at 64,000 bytes
-        // would split the char and panic on a naive slice.
-        let mut output = "a".repeat(MAX_TOOL_OUTPUT_CHARS - 1);
-        output.push('é');
-        output.push_str(&"b".repeat(1000));
-        let r = BashResult { output, code: Some(0) };
-        let formatted = format_bash_result(&r);
-        assert!(formatted.contains("truncated"));
-        // The kept prefix must be valid UTF-8 ending before the é.
-        let kept = formatted.split("\n... [truncated").next().unwrap();
-        assert!(kept.ends_with(&"a".repeat(MAX_TOOL_OUTPUT_CHARS - 1)));
-        assert!(!kept.contains('é'));
-    }
-
-    #[test]
-    fn exec_bash_merges_stdout_and_stderr_in_order() {
-        let cancel = AtomicBool::new(false);
-        let slot = Mutex::new(None);
-        let r = exec_bash(
-            &std::env::temp_dir(),
-            "echo out1; echo err1 >&2; echo out2",
-            BashOptions { sandbox: false, strip_env: &[], cancel: &cancel, child_slot: &slot },
-        )
-        .unwrap();
-        // One shared pipe => the interleaving is preserved exactly.
-        assert_eq!(r.output.replace("\r\n", "\n"), "out1\nerr1\nout2\n");
-    }
-
-    #[test]
-    fn exec_bash_returns_when_background_process_holds_the_pipe() {
-        let cancel = AtomicBool::new(false);
-        let slot = Mutex::new(None);
-        let start = std::time::Instant::now();
-        let r = exec_bash(
-            &std::env::temp_dir(),
-            "sleep 30 & echo $! > /tmp/th-bg-pid; echo started",
-            BashOptions { sandbox: false, strip_env: &[], cancel: &cancel, child_slot: &slot },
-        )
-        .unwrap();
-        let elapsed = start.elapsed();
-        // Without the grace-period fix this blocks until `sleep 30` exits.
-        assert!(elapsed < std::time::Duration::from_secs(5), "exec_bash hung: {elapsed:?}");
-        assert!(r.output.contains("started"), "{}", r.output);
-        assert_eq!(r.code, Some(0));
-        // Clean up the background process we deliberately left running.
-        if let Ok(pid) = std::fs::read_to_string("/tmp/th-bg-pid") {
-            if let Ok(pid) = pid.trim().parse::<u32>() {
-                kill_pid(pid);
-            }
-        }
-        let _ = std::fs::remove_file("/tmp/th-bg-pid");
-    }
-
-    #[test]
     fn cancelled_tool_calls_all_get_results() {
-        // One response with two bash tool calls; the frontend cancels after
-        // the first tool result. The second call must still get a tool
-        // result ("[cancelled]") so the context stays API-valid.
         let dir = std::env::temp_dir().join(format!("th-cancel-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let url = mock_provider_url(vec![
@@ -1106,6 +2238,10 @@ mod tests {
             wire: Wire::Openai,
             url,
             api_key: None,
+            reasoning_effort: None,
+            max_output_tokens: None,
+            context_window: None,
+            send_reasoning: None,
         };
         let session = dir.join("ctx.jsonl");
         let mut agent = Agent::new(Config::default(), model, session.clone(), dir.clone());
@@ -1117,7 +2253,7 @@ mod tests {
         assert_eq!(tool_msgs.len(), 2, "both tool calls need results: {msgs:?}");
         assert_eq!(tool_msgs[0].tool_call_id.as_deref(), Some("c1"));
         assert_eq!(tool_msgs[1].tool_call_id.as_deref(), Some("c2"));
-        assert_eq!(tool_msgs[1].content.as_deref(), Some("[cancelled]"));
+        assert_eq!(tool_msgs[1].content.as_ref().map(|c| c.text()).as_deref(), Some("[cancelled]"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1134,17 +2270,5 @@ mod tests {
         fn is_cancelled(&self) -> bool {
             self.done >= 1
         }
-    }
-
-    #[test]
-    fn system_prompt_mentions_key_contract_points() {
-        let p = system_prompt(Path::new("/work"), Path::new("/work/.tinyhand/sessions/a.jsonl"), false);
-        assert!(p.contains("/work"));
-        assert!(p.contains("context.jsonl") || p.contains("a.jsonl"));
-        assert!(p.contains("bash"));
-        assert!(p.contains("SKILL.md"));
-        assert!(p.contains("mcp-cli"));
-        assert!(p.split_whitespace().count() < 300);
-        assert!(!p.contains("ask_user"));
     }
 }

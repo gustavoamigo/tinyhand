@@ -30,6 +30,35 @@ pub struct Provider {
 pub struct ModelDef {
     pub provider: String,
     pub id: String,
+    /// Sent as `reasoning_effort` on every request (measured: "high").
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Cap on output tokens per call: `max_tokens` on the openai wire,
+    /// `max_tokens` on the anthropic wire (instead of the 16384 default).
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
+    /// The model's context window in tokens (compaction threshold base).
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// "auto" (default) | "true" | "false": send earlier `reasoning_content`
+    /// back on assistant messages (qwen[3-9]-style models expect it).
+    #[serde(default)]
+    pub send_reasoning: Option<String>,
+}
+
+/// Automatic context compaction settings (Freehand's defaults).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CompactionConfig {
+    /// On by default.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Fixed threshold; default: context_window - reserve_tokens.
+    #[serde(default)]
+    pub threshold_tokens: Option<u64>,
+    #[serde(default)]
+    pub reserve_tokens: Option<u64>,
+    #[serde(default)]
+    pub keep_recent_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -40,6 +69,21 @@ pub struct Config {
     pub providers: BTreeMap<String, Provider>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelDef>,
+    /// Replaces prompts/system.md at run time; relative to this config file.
+    #[serde(default)]
+    pub system_prompt_file: Option<String>,
+    /// Default seconds before a bash command is killed (default 120).
+    #[serde(default)]
+    pub bash_timeout_s: Option<u64>,
+    /// Cap on a whole provider reply (default 1800: a 32,768-token reply at
+    /// 57 tok/s takes ~575 s).
+    #[serde(default)]
+    pub request_timeout_s: Option<u64>,
+    #[serde(default)]
+    pub compaction: Option<CompactionConfig>,
+    /// Where this config was loaded from (for `system_prompt_file`).
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
 }
 
 /// A model alias resolved to everything the agent loop needs.
@@ -50,6 +94,10 @@ pub struct ResolvedModel {
     pub wire: Wire,
     pub url: String,
     pub api_key: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub max_output_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    pub send_reasoning: Option<String>,
 }
 
 impl Config {
@@ -82,8 +130,25 @@ impl Config {
     pub fn load_from(path: &Path) -> Result<Config, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
-        serde_json::from_str(&text)
-            .map_err(|e| format!("invalid config {}: {e}", path.display()))
+        let mut cfg: Config = serde_json::from_str(&text)
+            .map_err(|e| format!("invalid config {}: {e}", path.display()))?;
+        cfg.source_path = Some(path.to_path_buf());
+        Ok(cfg)
+    }
+
+    /// The `system_prompt_file` override, read at run time (relative to the
+    /// config file's directory). `Ok(None)` when the key is absent.
+    pub fn system_prompt_override(&self) -> Result<Option<String>, String> {
+        let Some(rel) = &self.system_prompt_file else {
+            return Ok(None);
+        };
+        let path = match &self.source_path {
+            Some(dir) if !Path::new(rel).is_absolute() => dir.parent().unwrap_or(Path::new(".")).join(rel),
+            _ => PathBuf::from(rel),
+        };
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|e| format!("cannot read system_prompt_file {}: {e}", path.display()))
     }
 
     /// Every `api_key_env` name referenced across all providers.
@@ -132,6 +197,10 @@ impl Config {
             wire: provider.wire,
             url: provider.url.clone(),
             api_key,
+            reasoning_effort: def.reasoning_effort.clone(),
+            max_output_tokens: def.max_output_tokens,
+            context_window: def.context_window,
+            send_reasoning: def.send_reasoning.clone(),
         })
     }
 }

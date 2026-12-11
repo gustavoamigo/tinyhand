@@ -1,0 +1,1 @@
+Summarize the beginning of this user task so the retained later messages can be understood. Use headings: Original Request, Early Progress, Context Needed to Continue. Preserve exact paths, decisions, constraints and pending work. Do not infer later messages.

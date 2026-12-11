@@ -1,5 +1,5 @@
-//! Shared test helpers: an in-process mock OpenAI-compatible provider and
-//! process drivers.
+//! Shared test helpers: an in-process mock OpenAI-compatible provider that
+//! records every request body, and process drivers.
 
 #![allow(dead_code)]
 
@@ -7,30 +7,51 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-/// A one-shot mock OpenAI chat-completions server.
-/// Each incoming request pops the next canned response from `responses`.
+/// One canned reply: a JSON body with a status (and optional Retry-After).
+pub enum Canned {
+    Json(Value),
+    Status { code: u16, body: String, retry_after: Option<u64> },
+}
+
+impl From<Value> for Canned {
+    fn from(v: Value) -> Canned {
+        Canned::Json(v)
+    }
+}
+
+/// A recording mock OpenAI chat-completions server.
+/// Each incoming request pops the next canned response from `responses`
+/// and records the request body for later assertions.
 pub struct MockProvider {
     pub url: String,
+    requests: Arc<Mutex<Vec<Value>>>,
     shutdown: mpsc::Sender<()>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl MockProvider {
     pub fn start(responses: Vec<Value>) -> MockProvider {
+        Self::start_with(responses.into_iter().map(Canned::Json).collect())
+    }
+
+    pub fn start_with(responses: Vec<Canned>) -> MockProvider {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = mpsc::channel::<()>();
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = requests.clone();
         let handle = std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let mut responses = responses.into_iter();
             loop {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        serve_one(stream, &mut responses);
+                        serve_one(stream, &mut responses, &recorder);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if rx.try_recv().is_ok() {
@@ -44,9 +65,15 @@ impl MockProvider {
         });
         MockProvider {
             url: format!("http://{addr}/v1/chat/completions"),
+            requests,
             shutdown: tx,
             handle: Some(handle),
         }
+    }
+
+    /// Every request body received so far, in order.
+    pub fn requests(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
     }
 
     pub fn config_json(&self) -> Value {
@@ -71,7 +98,7 @@ impl Drop for MockProvider {
     }
 }
 
-fn serve_one(mut stream: TcpStream, responses: &mut dyn Iterator<Item = Value>) {
+fn serve_one(mut stream: TcpStream, responses: &mut dyn Iterator<Item = Canned>, recorder: &Arc<Mutex<Vec<Value>>>) {
     stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut content_length = 0usize;
@@ -91,13 +118,22 @@ fn serve_one(mut stream: TcpStream, responses: &mut dyn Iterator<Item = Value>) 
     if reader.read_exact(&mut buf).is_err() {
         return;
     }
-    let _request: Value = serde_json::from_slice(&buf).unwrap_or(json!({}));
-    let response = responses.next().unwrap_or_else(|| {
-        json!({ "choices": [ { "message": { "role": "assistant", "content": "no more canned responses" } } ] })
-    });
-    let body = serde_json::to_vec(&response).unwrap();
+    let request: Value = serde_json::from_slice(&buf).unwrap_or(json!({}));
+    recorder.lock().unwrap().push(request);
+    let (status_line, extra_headers, body) = match responses.next().unwrap_or(Canned::Json(
+        json!({ "choices": [ { "message": { "role": "assistant", "content": "no more canned responses" } } ] }),
+    )) {
+        Canned::Json(v) => ("200 OK".to_string(), String::new(), serde_json::to_vec(&v).unwrap()),
+        Canned::Status { code, body, retry_after } => {
+            let extra = match retry_after {
+                Some(ra) => format!("retry-after: {ra}\r\n"),
+                None => String::new(),
+            };
+            (format!("{code} Error"), extra, body.into_bytes())
+        }
+    };
     let head = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {status_line}\r\n{extra_headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -121,6 +157,43 @@ pub fn bash_response(id: &str, command: &str) -> Value {
             } ]
         } } ]
     })
+}
+
+/// Canned assistant reply cut off by the output limit.
+pub fn finish_length_response(text: &str) -> Value {
+    json!({ "choices": [ { "message": { "role": "assistant", "content": text }, "finish_reason": "length" } ] })
+}
+
+/// Canned assistant reply with reasoning_content and a bash tool call.
+pub fn reasoning_bash_response(id: &str, command: &str, reasoning: &str) -> Value {
+    json!({
+        "choices": [ { "message": {
+            "role": "assistant", "content": null,
+            "reasoning_content": reasoning,
+            "tool_calls": [ {
+                "id": id, "type": "function",
+                "function": { "name": "bash", "arguments": json!({ "command": command }).to_string() }
+            } ]
+        }, "finish_reason": "tool_calls" } ]
+    })
+}
+
+/// Canned view_image tool-call response.
+pub fn view_image_response(id: &str, path: &str) -> Value {
+    json!({
+        "choices": [ { "message": {
+            "role": "assistant", "content": null,
+            "tool_calls": [ {
+                "id": id, "type": "function",
+                "function": { "name": "view_image", "arguments": json!({ "path": path }).to_string() }
+            } ]
+        }, "finish_reason": "tool_calls" } ]
+    })
+}
+
+/// Canned empty reply (no text, no tool calls).
+pub fn empty_response() -> Value {
+    json!({ "choices": [ { "message": { "role": "assistant", "content": null }, "finish_reason": "stop" } ] })
 }
 
 /// Canned ask_user tool-call response.

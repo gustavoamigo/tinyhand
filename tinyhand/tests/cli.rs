@@ -12,6 +12,17 @@ fn tinyhand_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tinyhand")
 }
 
+/// The session transcript in `dir` (the sessions dir also holds the
+/// session's `out/` directory with the full bash outputs).
+fn session_jsonl(dir: &Path) -> std::path::PathBuf {
+    std::fs::read_dir(dir.join(".tinyhand/sessions"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false))
+        .expect("no session transcript")
+}
+
 fn run_cli(cwd: &Path, config: &Path, args: &[&str]) -> std::process::Output {
     Command::new(tinyhand_bin())
         .args(args)
@@ -45,15 +56,26 @@ fn single_shot_runs_bash_tool_and_persists_context() {
     assert_eq!(std::fs::read_to_string(dir.join("marker.txt")).unwrap().trim(), "from-bash");
 
     // context.jsonl: system, user, assistant(tool_calls), tool, assistant(text)
-    let sessions = std::fs::read_dir(dir.join(".tinyhand/sessions")).unwrap();
-    let session: Vec<_> = sessions.filter_map(|e| e.ok()).collect();
-    assert_eq!(session.len(), 1);
-    let msgs = common::read_jsonl(&session[0].path());
+    let session = session_jsonl(&dir);
+    let msgs = common::read_jsonl(&session);
     let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
     assert_eq!(roles, vec!["system", "user", "assistant", "tool", "assistant"]);
     assert!(msgs[2]["tool_calls"][0]["function"]["name"] == "bash");
     assert!(msgs[3]["content"].as_str().unwrap().contains("from-bash"));
-    assert!(msgs[0]["content"].as_str().unwrap().contains("SKILL.md"));
+    // The system prompt is the measured bare-accurate text, byte for byte.
+    assert_eq!(
+        msgs[0]["content"].as_str().unwrap(),
+        "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, \
+         executes the tools you call, and appends their results. Nothing else is decided for you. How you approach \
+         the task is yours to manage. We do not restrict how you complete the task; your goal is to complete it as \
+         accurately as possible, giving it your best effort.\n\nTools: bash, view_image.\n\nWhen the task is done, \
+         reply without calling a tool: that reply ends the task, so say what was produced and where.\n"
+    );
+    // The environment block is the first user message, followed by the task.
+    let first_user = msgs[1]["content"].as_str().unwrap();
+    assert!(first_user.starts_with("<context>\n<environment>\ncwd: "), "{first_user}");
+    assert!(first_user.contains("transcript: "), "{first_user}");
+    assert!(first_user.ends_with("create marker.txt\n"), "{first_user}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -136,15 +158,10 @@ fn tool_error_exit_code_is_reported_to_model() {
 
     let out = run_cli(&dir, &config, &["fail"]);
     assert!(out.status.success());
-    let msgs = common::read_jsonl(
-        &std::fs::read_dir(dir.join(".tinyhand/sessions"))
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .next()
-            .unwrap()
-            .path(),
-    );
+    let msgs = common::read_jsonl(&session_jsonl(&dir));
     let tool_msg: Value = msgs.iter().find(|m| m["role"] == "tool").unwrap().clone();
-    assert!(tool_msg["content"].as_str().unwrap().contains("[exit code 7]"));
+    // Freehand's result format: every result ends with [exit {rc}, {secs}s].
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.contains("[exit 7, "), "{content}");
     let _ = std::fs::remove_dir_all(&dir);
 }

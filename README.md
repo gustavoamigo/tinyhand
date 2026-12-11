@@ -1,7 +1,10 @@
 # tinyhand
 
-A minimalist, headless coding agent harness in Rust. One tool (`bash`),
-file-backed state (`context.jsonl`), blocking I/O, zero framework bloat.
+A minimalist, headless coding agent harness in Rust. Tools `bash` and
+`view_image` (plus `ask_user` under ACP form elicitation), file-backed
+state (`context.jsonl`), blocking I/O, zero framework bloat. Every
+model-visible text lives in `tinyhand/prompts/` and is loaded with
+`include_str!` — no prompt text in the Rust code.
 
 - **Core harness** (`tinyhand/`): synchronous agent loop over
   `ureq` + `serde_json` + `std::thread`. No async runtime.
@@ -45,7 +48,13 @@ This repo ships `.tinyhand/config.json` pointing at a local model server:
     }
   },
   "models": {
-    "qwen": { "provider": "local", "id": "qwen4-35b-a3b-unsloth-ud-iq4_xs" }
+    "qwen": {
+      "provider": "local",
+      "id": "qwen4-35b-a3b-unsloth-ud-iq4_xs",
+      "reasoning_effort": "high",
+      "max_output_tokens": 32768,
+      "context_window": 262144
+    }
   }
 }
 ```
@@ -54,6 +63,19 @@ Providers and models are separate so several models can share one
 endpoint. Secrets live in environment variables named by `api_key_env`
 (e.g. `"api_key_env": "ANTHROPIC_API_KEY"`); the `anthropic` and `openai`
 wire protocols are both supported.
+
+Per-model request settings (the measured ones above): `reasoning_effort`
+is sent on every request; `max_output_tokens` becomes `max_tokens` on the
+openai wire and replaces the 16384 default on the anthropic wire;
+`context_window` is the base for the compaction threshold. Requests are
+non-streamed. For qwen[3-9]-style models the model's `reasoning_content`
+is kept on assistant messages and sent back on later requests (set
+`send_reasoning` to `"true"`/`"false"` to override the automatic
+decision). Global keys: `bash_timeout_s` (default 120),
+`request_timeout_s` (default 1800 — a 32,768-token reply at 57 tok/s
+takes ~575 s), `compaction` (see below), and `system_prompt_file` (a
+path relative to the config file that replaces `prompts/system.md` at
+run time).
 
 ### Environment overrides
 
@@ -76,9 +98,25 @@ tinyhand --acp                             # ACP v1 agent over stdio
 ```
 
 Each session is an append-only JSONL file
-(`.tinyhand/sessions/<id>.jsonl` by default). There is no automatic
-compaction: the context path is given to the model in the system prompt,
-and the model can inspect or truncate its own history via `bash`.
+(`.tinyhand/sessions/<id>.jsonl` by default). The system prompt is the
+measured bare-accurate text and carries nothing else; the environment
+(cwd, os, shell, date, git repository, transcript path, skills, mcp-cli)
+goes in the first user message, followed by the task.
+
+Bash output is written to a file next to the transcript
+(`.tinyhand/sessions/<id>/out/<n>.txt`), the process group is killed
+after `timeout_s` (default 120 s), and results are cut in the middle at
+40,000 characters with the full-output file named so the model can read
+the rest.
+
+Context is compacted automatically (Freehand's compaction, ported): when
+the estimated context passes `context_window - 16,384` (or
+`compaction.threshold_tokens` when set), the older part is summarised
+(the newest 20,000 tokens stay verbatim, reasoning is dropped and tool
+results cut to 2,000 chars in the summary input), the original transcript
+is archived next to the session file, and the summary replaces the older
+messages. Set `compaction.enabled: false` to turn it off.
+
 Sub-agents are just `tinyhand "<subtask>"` (optionally `-m qwen`) invoked
 from `bash`.
 
@@ -151,6 +189,38 @@ Servers come from `$MCP_CONFIG_PATH`, `./mcp_servers.json`, or
 HTTP `url` entries). stdio servers are amortized behind a lazy per-server
 daemon on `/tmp/mcp-cli-<hash>.sock` with a 60-second idle timeout.
 A self-discovery skill lives at `.agents/skills/mcp-cli/SKILL.md`.
+
+## Differences from SPEC.md
+
+The spec (SPEC.md, unchanged) describes the original design. What the
+implementation does differently, and why:
+
+- **Automatic compaction instead of self-managed context.** SPEC.md 3.3
+  says the model inspects, summarizes or truncates its own transcript via
+  `bash`, with no automatic summarization. Measured on the local model
+  (context-economics/HANDOFF.md): the model pruned rarely and badly, even
+  with status-line notes, so self-management was dropped. tinyhand now
+  runs Freehand's automatic compaction (on by default; the user's
+  decision: "the compaction code in FH bare is good"). The pi-mono MIT
+  attribution is kept in THIRD_PARTY_NOTICES.md.
+- **`view_image` added.** The spec allows `bash` only (plus `ask_user`
+  under ACP elicitation). The measured Freehand setup that scored 22/24
+  had `view_image`, so tinyhand has it too; the image reaches the model
+  the way Freehand sends it on the chat API (a user message with an
+  `image_url` data URL right after the tool results).
+- **System prompt and environment layout taken from the measured
+  Freehand setup.** The system prompt is `bare/prompt-accurate.md` byte
+  for byte; cwd/paths/skills/mcp-cli facts go in an environment block in
+  the first user message, not in the system prompt. The spec's prompt
+  invited self-management (see above).
+- **Request settings as measured:** `reasoning_effort: high`,
+  `max_tokens: 32768`, non-streamed, qwen-style `reasoning_content` sent
+  back, cut-off (`finish_reason: "length"`) replies noted and retried
+  instead of ending the turn, request retries (4) on connection errors,
+  429 and 5xx, empty-reply retries (2), and a 1800 s request timeout.
+- **The ACP model selector** (`session/set_config_option` with the
+  `model` config option) is documented in the ACP section above; the
+  spec predates ACP v1's config options.
 
 ## Tests
 

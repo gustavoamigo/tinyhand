@@ -66,6 +66,16 @@ fn config_options(shared: &Shared, current: Option<&str>) -> Value {
     ])
 }
 
+/// The ACP tool-call title: the bash `description` argument when present.
+fn tool_title(call: &ToolCall, input: &Value) -> String {
+    input
+        .get("description")
+        .and_then(|d| d.as_str())
+        .filter(|d| !d.is_empty())
+        .unwrap_or(call.function.name.as_str())
+        .to_string()
+}
+
 /// Switch a session's model alias; errors on unknown session/model.
 fn switch_model(shared: &mut Shared, session_id: &str, alias: &str) -> Result<(), String> {
     if !shared.config.models.contains_key(alias) {
@@ -171,7 +181,7 @@ impl Frontend for AcpFrontend {
                 "sessionUpdate": "tool_call",
                 "toolCallId": call.id,
                 "kind": "execute",
-                "title": call.function.name,
+                "title": tool_title(call, &input),
                 "status": "in_progress",
                 "rawInput": input,
             }),
@@ -604,10 +614,11 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 match m.role.as_str() {
                     "user" => acp.notify(
                         session_id,
-                        json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": m.content.unwrap_or_default() } }),
+                        json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": m.text() } }),
                     ),
                     "assistant" => {
-                        if let Some(t) = &m.content {
+                        let t = m.text();
+                        if !t.is_empty() {
                             acp.notify(
                                 session_id,
                                 json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": t } }),
@@ -617,14 +628,17 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                             for c in calls {
                                 acp.notify(
                                     session_id,
-                                    json!({
-                                        "sessionUpdate": "tool_call",
-                                        "toolCallId": c.id,
-                                        "kind": "execute",
-                                        "title": c.function.name,
-                                        "status": "completed",
-                                        "rawInput": serde_json::from_str::<Value>(&c.function.arguments).unwrap_or(json!({})),
-                                    }),
+                                    {
+                                        let input = serde_json::from_str::<Value>(&c.function.arguments).unwrap_or(json!({}));
+                                        json!({
+                                            "sessionUpdate": "tool_call",
+                                            "toolCallId": c.id,
+                                            "kind": "execute",
+                                            "title": tool_title(c, &input),
+                                            "status": "completed",
+                                            "rawInput": input,
+                                        })
+                                    },
                                 );
                             }
                         }
