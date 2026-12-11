@@ -261,12 +261,16 @@ fn git_root(cwd: &Path) -> Option<PathBuf> {
 }
 
 /// The first user message: the environment block, then the task.
-pub fn environment_block(cwd: &Path, session_path: &Path, task: &str) -> String {
+/// `template_override` (the config's `environment_file`) replaces the
+/// built-in template; the same placeholders are substituted, in the same
+/// order, so a template without other placeholders gives its text verbatim
+/// with the task in place of `{task}`.
+pub fn environment_block(cwd: &Path, session_path: &Path, task: &str, template_override: Option<&str>) -> String {
     let git = match git_root(cwd) {
         Some(root) => format!("git repository: {}\n", root.display()),
         None => String::new(),
     };
-    let mut out = ENVIRONMENT_TEMPLATE.to_string();
+    let mut out = template_override.unwrap_or(ENVIRONMENT_TEMPLATE).to_string();
     out = out.replace("{cwd}", &cwd.display().to_string());
     out = out.replace("{os}", &os_description());
     out = out.replace("{date}", &civil_date(SystemTime::now()));
@@ -1425,7 +1429,8 @@ impl Agent {
             append_message(&self.session_path, &sys).map_err(|e| e.to_string())?;
             messages.push(sys);
             let task = prompt.unwrap_or("");
-            let text = environment_block(&self.cwd, &self.session_path, task);
+            let template = self.config.environment_override()?;
+            let text = environment_block(&self.cwd, &self.session_path, task, template.as_deref());
             let msg = Message::user(text);
             append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
             messages.push(msg);
@@ -1962,7 +1967,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("th-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let block = environment_block(&dir, &dir.join("s.jsonl"), "do the task");
+        let block = environment_block(&dir, &dir.join("s.jsonl"), "do the task", None);
         assert!(block.starts_with("<context>\n<environment>\ncwd: "), "{block}");
         assert!(block.contains("os: "), "{block}");
         assert!(block.contains("shell: bash (commands run in bash -c)\n"), "{block}");

@@ -72,6 +72,10 @@ pub struct Config {
     /// Replaces prompts/system.md at run time; relative to this config file.
     #[serde(default)]
     pub system_prompt_file: Option<String>,
+    /// Replaces prompts/environment.md at run time; relative to this config
+    /// file, same placeholders ({cwd} {os} {date} {git} {transcript} {task}).
+    #[serde(default)]
+    pub environment_file: Option<String>,
     /// Default seconds before a bash command is killed (default 120).
     #[serde(default)]
     pub bash_timeout_s: Option<u64>,
@@ -136,19 +140,36 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Resolve a config-relative path (absolute paths pass through).
+    fn resolve_config_path(&self, rel: &str) -> PathBuf {
+        match &self.source_path {
+            Some(dir) if !Path::new(rel).is_absolute() => dir.parent().unwrap_or(Path::new(".")).join(rel),
+            _ => PathBuf::from(rel),
+        }
+    }
+
     /// The `system_prompt_file` override, read at run time (relative to the
     /// config file's directory). `Ok(None)` when the key is absent.
     pub fn system_prompt_override(&self) -> Result<Option<String>, String> {
         let Some(rel) = &self.system_prompt_file else {
             return Ok(None);
         };
-        let path = match &self.source_path {
-            Some(dir) if !Path::new(rel).is_absolute() => dir.parent().unwrap_or(Path::new(".")).join(rel),
-            _ => PathBuf::from(rel),
-        };
+        let path = self.resolve_config_path(rel);
         std::fs::read_to_string(&path)
             .map(Some)
             .map_err(|e| format!("cannot read system_prompt_file {}: {e}", path.display()))
+    }
+
+    /// The `environment_file` override, read at run time (relative to the
+    /// config file's directory). `Ok(None)` when the key is absent.
+    pub fn environment_override(&self) -> Result<Option<String>, String> {
+        let Some(rel) = &self.environment_file else {
+            return Ok(None);
+        };
+        let path = self.resolve_config_path(rel);
+        std::fs::read_to_string(&path)
+            .map(Some)
+            .map_err(|e| format!("cannot read environment_file {}: {e}", path.display()))
     }
 
     /// Every `api_key_env` name referenced across all providers.

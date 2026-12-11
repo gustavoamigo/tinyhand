@@ -73,9 +73,14 @@ is kept on assistant messages and sent back on later requests (set
 `send_reasoning` to `"true"`/`"false"` to override the automatic
 decision). Global keys: `bash_timeout_s` (default 120),
 `request_timeout_s` (default 1800 — a 32,768-token reply at 57 tok/s
-takes ~575 s), `compaction` (see below), and `system_prompt_file` (a
-path relative to the config file that replaces `prompts/system.md` at
-run time).
+takes ~575 s), `compaction` (see below), `system_prompt_file` (a path
+relative to the config file that replaces `prompts/system.md` at run
+time), and `environment_file` (a path relative to the config file that
+replaces the built-in `prompts/environment.md` template at run time;
+the same placeholders — `{cwd}` `{os}` `{date}` `{git}` `{transcript}`
+`{task}` — are substituted in the same order, so a template without
+other placeholders gives its text verbatim with the task in place of
+`{task}`).
 
 ### Environment overrides
 

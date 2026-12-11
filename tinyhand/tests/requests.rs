@@ -380,3 +380,43 @@ fn system_prompt_file_replaces_the_builtin_prompt() {
     assert_eq!(reqs[0]["messages"][0]["content"], custom);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn environment_file_replaces_the_builtin_template() {
+    // The benchmark rig sends the first user message Freehand sent in the
+    // measured runs, byte for byte: "<environment>\n...\n</environment>\n\n"
+    // + task + "\n". The rig's file is exactly that text with {task} in
+    // place of the task.
+    let dir = tmpdir("envfile");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let template = "<environment>\ncwd: /app (the task's container; you are root)\n</environment>\n\n{task}\n";
+    std::fs::write(dir.join("env.md"), template).unwrap();
+    let mut cfg = mock.config_json();
+    cfg["environment_file"] = json!("env.md");
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let reqs = mock.requests();
+    let first = reqs[0]["messages"][1]["content"].as_str().unwrap();
+    // Byte equality, including the trailing newline.
+    assert_eq!(
+        first,
+        "<environment>\ncwd: /app (the task's container; you are root)\n</environment>\n\ndo the task\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_environment_file_is_a_clear_error() {
+    let dir = tmpdir("envfile-missing");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let mut cfg = mock.config_json();
+    cfg["environment_file"] = json!("nope.md");
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["go"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("environment_file"), "{stderr}");
+    assert!(stderr.contains("nope.md"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
