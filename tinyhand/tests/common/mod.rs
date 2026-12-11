@@ -143,6 +143,14 @@ pub fn write_config(dir: &Path, cfg: &Value) -> std::path::PathBuf {
     path
 }
 
+/// Serializes e2e tests so they don't hammer the shared local model
+/// server concurrently (which can perturb model behavior).
+pub fn e2e_lock() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::{Mutex, OnceLock};
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// True if the local model server used for e2e tests is reachable.
 pub fn local_model_available() -> bool {
     TcpStream::connect_timeout(

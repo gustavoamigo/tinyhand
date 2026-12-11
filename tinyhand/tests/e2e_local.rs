@@ -36,6 +36,7 @@ fn uniq(tag: &str) -> String {
 
 #[test]
 fn e2e_single_shot_uses_bash_to_create_file() {
+    let _guard = common::e2e_lock();
     if !local_model_available() {
         eprintln!("skipping: local model server not reachable on 127.0.0.1:8094");
         return;
@@ -74,6 +75,7 @@ fn e2e_single_shot_uses_bash_to_create_file() {
 
 #[test]
 fn e2e_model_can_inspect_and_summarize_its_own_context() {
+    let _guard = common::e2e_lock();
     if !local_model_available() {
         eprintln!("skipping: local model server not reachable on 127.0.0.1:8094");
         return;
