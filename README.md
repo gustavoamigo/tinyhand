@@ -197,19 +197,18 @@ implementation does differently, and why:
 
 - **Automatic compaction instead of self-managed context.** SPEC.md 3.3
   says the model inspects, summarizes or truncates its own transcript via
-  `bash`, with no automatic summarization. Measured on the local model
-  (context-economics/HANDOFF.md): the model pruned rarely and badly, even
-  with status-line notes, so self-management was dropped. tinyhand now
-  runs Freehand's automatic compaction (on by default; the user's
-  decision: "the compaction code in FH bare is good"). The pi-mono MIT
-  attribution is kept in THIRD_PARTY_NOTICES.md.
+  `bash`, with no automatic summarization. Measured on a local model, the
+  model pruned rarely and badly, even with status-line notes, so
+  self-management was dropped. tinyhand runs Freehand's automatic
+  compaction instead (on by default). The pi-mono MIT attribution is kept
+  in THIRD_PARTY_NOTICES.md.
 - **`view_image` added.** The spec allows `bash` only (plus `ask_user`
-  under ACP elicitation). The measured Freehand setup that scored 22/24
+  under ACP elicitation). The measured Freehand setup
   had `view_image`, so tinyhand has it too; the image reaches the model
   the way Freehand sends it on the chat API (a user message with an
   `image_url` data URL right after the tool results).
 - **System prompt and environment layout taken from the measured
-  Freehand setup.** The system prompt is `bare/prompt-accurate.md` byte
+  Freehand setup.** The system prompt is Freehand's measured prompt byte
   for byte; cwd/paths/skills/mcp-cli facts go in an environment block in
   the first user message, not in the system prompt. The spec's prompt
   invited self-management (see above).
