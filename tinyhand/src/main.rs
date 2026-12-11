@@ -1,0 +1,149 @@
+//! tinyhand — minimalist headless coding agent harness.
+//!
+//! ```text
+//! tinyhand "<prompt>"                       Single-shot CLI mode
+//! tinyhand -m <model> "<prompt>"            Select a configured model alias
+//! tinyhand --session <path> "<prompt>"      Resume or target a context.jsonl
+//! tinyhand                                 Interactive CLI mode (stdin loop)
+//! tinyhand --acp                            ACP v1 agent over stdin/stdout
+//! tinyhand __exec --cwd <dir> -- <cmd>      Internal sandboxed self-re-exec
+//! ```
+
+mod acp;
+mod agent;
+mod config;
+mod sandbox;
+
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use agent::{Agent, Frontend};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Internal self-re-exec target for sandboxed bash (M3).
+    if args.first().map(String::as_str) == Some("__exec") {
+        let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut command: Option<String> = None;
+        let mut it = args.into_iter().skip(1);
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "--cwd" => {
+                    if let Some(d) = it.next() {
+                        cwd = PathBuf::from(d);
+                    }
+                }
+                "--" => {
+                    let mut cmd_parts = Vec::new();
+                    for p in it {
+                        cmd_parts.push(p);
+                    }
+                    command = Some(cmd_parts.join(" "));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let command = command.unwrap_or_default();
+        sandbox::run_exec(&cwd, &command);
+    }
+
+    if args.iter().any(|a| a == "--acp") {
+        acp::run();
+        return;
+    }
+
+    // CLI mode.
+    let mut model_alias: Option<String> = None;
+    let mut session: Option<PathBuf> = None;
+    let mut prompt_parts: Vec<String> = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-m" | "--model" => model_alias = it.next(),
+            "--session" => session = it.next().map(PathBuf::from),
+            other => prompt_parts.push(other.to_string()),
+        }
+    }
+    let prompt = if prompt_parts.is_empty() { None } else { Some(prompt_parts.join(" ")) };
+
+    let cfg = match config::Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("tinyhand: {e}");
+            std::process::exit(1);
+        }
+    };
+    let model = match cfg.resolve(model_alias.as_deref()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("tinyhand: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let session_path = session.unwrap_or_else(|| agent::new_session_path(&cwd));
+
+    let mut agent = Agent::new(cfg, model, session_path.clone(), cwd.clone());
+    let cancel = AtomicBool::new(false);
+    let mut fe = CliFrontend { cancel: &cancel };
+
+    match prompt {
+        Some(p) => {
+            if let Err(e) = agent.run(Some(&p), &mut fe) {
+                eprintln!("tinyhand: {e}");
+                std::process::exit(1);
+            }
+        }
+        None => {
+            // Interactive mode: one turn per stdin line.
+            eprintln!("tinyhand interactive (model: {}, session: {})", model_alias_or_default(&agent), session_path.display());
+            let stdin = io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                let line = line.trim().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                if line == "exit" || line == "quit" {
+                    break;
+                }
+                cancel.store(false, Ordering::Relaxed);
+                if let Err(e) = agent.run(Some(&line), &mut fe) {
+                    eprintln!("tinyhand: {e}");
+                }
+            }
+        }
+    }
+}
+
+fn model_alias_or_default(agent: &Agent) -> &str {
+    &agent.model.alias
+}
+
+struct CliFrontend<'a> {
+    cancel: &'a AtomicBool,
+}
+
+impl Frontend for CliFrontend<'_> {
+    fn on_text(&mut self, text: &str) {
+        println!("{text}");
+        let _ = io::stdout().flush();
+    }
+    fn on_tool_call(&mut self, call: &agent::ToolCall) {
+        eprintln!("[tool] {} {}", call.function.name, call.function.arguments);
+    }
+    fn on_tool_result(&mut self, _call: &agent::ToolCall, output: &str) {
+        let mut preview = output.replace('\n', " ");
+        if preview.len() > 200 {
+            preview.push_str(" ...");
+        }
+        eprintln!("[result] {preview}");
+    }
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}

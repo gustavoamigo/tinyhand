@@ -1,0 +1,19 @@
+[package]
+name = "mcp-cli"
+version = "0.1.0"
+edition = "2021"
+description = "LLM-ergonomic CLI for discovering and invoking MCP tools on demand"
+license = "MIT"
+
+[dependencies]
+rmcp = { version = "=3.12.1", default-features = false, features = [
+  "client",
+  "transport-child-process",
+  "transport-streamable-http-client-reqwest",
+  "reqwest",
+  "auth",
+] }
+reqwest = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-std", "net", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

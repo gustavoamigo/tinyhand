@@ -1,0 +1,218 @@
+//! Provider/model registry: `config.json` loading with env overrides.
+//!
+//! Precedence: `$TINYHAND_CONFIG` > `./.tinyhand/config.json` >
+//! `~/.config/tinyhand/config.json`. Secrets stay in environment
+//! variables referenced by `api_key_env`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Wire protocol adapter used to talk to a provider endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Wire {
+    Openai,
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Provider {
+    pub wire: Wire,
+    pub url: String,
+    /// Name of the environment variable holding the API key, if any.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelDef {
+    pub provider: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, Provider>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelDef>,
+}
+
+/// A model alias resolved to everything the agent loop needs.
+#[derive(Debug, Clone)]
+pub struct ResolvedModel {
+    pub alias: String,
+    pub model_id: String,
+    pub wire: Wire,
+    pub url: String,
+    pub api_key: Option<String>,
+}
+
+impl Config {
+    /// Candidate config paths in precedence order.
+    pub fn candidate_paths() -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Ok(p) = std::env::var("TINYHAND_CONFIG") {
+            if !p.is_empty() {
+                paths.push(PathBuf::from(p));
+            }
+        }
+        paths.push(PathBuf::from("./.tinyhand/config.json"));
+        if let Ok(home) = std::env::var("HOME") {
+            paths.push(Path::new(&home).join(".config/tinyhand/config.json"));
+        }
+        paths
+    }
+
+    /// Load the first existing candidate config. Returns an empty config
+    /// when no candidate exists (resolution then fails with guidance).
+    pub fn load() -> Result<Config, String> {
+        for path in Self::candidate_paths() {
+            if path.is_file() {
+                return Self::load_from(&path);
+            }
+        }
+        Ok(Config::default())
+    }
+
+    pub fn load_from(path: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("invalid config {}: {e}", path.display()))
+    }
+
+    /// Every `api_key_env` name referenced across all providers.
+    /// The sandbox strips these from child environments.
+    pub fn api_key_envs(&self) -> Vec<String> {
+        self.providers
+            .values()
+            .filter_map(|p| p.api_key_env.clone())
+            .collect()
+    }
+
+    /// Resolve a model alias. `None` falls back to `$TINYHAND_MODEL`,
+    /// then `default_model`.
+    pub fn resolve(&self, alias: Option<&str>) -> Result<ResolvedModel, String> {
+        let alias: String = match alias {
+            Some(a) => a.to_string(),
+            None => match std::env::var("TINYHAND_MODEL") {
+                Ok(m) if !m.is_empty() => m,
+                _ => self
+                    .default_model
+                    .clone()
+                    .ok_or_else(|| "no model alias given and no default_model configured".to_string())?,
+            },
+        };
+        let def = self.models.get(&alias).ok_or_else(|| {
+            let mut keys: Vec<&str> = self.models.keys().map(String::as_str).collect();
+            keys.sort();
+            format!(
+                "unknown model alias '{alias}' (configured: {})",
+                if keys.is_empty() { "<none>".to_string() } else { keys.join(", ") }
+            )
+        })?;
+        let provider = self.providers.get(&def.provider).ok_or_else(|| {
+            format!("model '{alias}' references unknown provider '{}'", def.provider)
+        })?;
+        let api_key = match &provider.api_key_env {
+            Some(env) => Some(
+                std::env::var(env)
+                    .map_err(|_| format!("api key env var '{env}' is not set (required by provider '{}')", def.provider))?,
+            ),
+            None => None,
+        };
+        Ok(ResolvedModel {
+            alias,
+            model_id: def.id.clone(),
+            wire: provider.wire,
+            url: provider.url.clone(),
+            api_key,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{
+      "default_model": "sonnet",
+      "providers": {
+        "anthropic": {
+          "wire": "anthropic",
+          "url": "https://api.anthropic.com/v1/messages",
+          "api_key_env": "ANTHROPIC_API_KEY"
+        },
+        "local": { "wire": "openai", "url": "http://127.0.0.1:8080/v1/chat/completions", "api_key_env": null }
+      },
+      "models": {
+        "sonnet": { "provider": "anthropic", "id": "claude-sonnet-4-6" },
+        "qwen":   { "provider": "local",     "id": "qwen-35b" }
+      }
+    }"#;
+
+    #[test]
+    fn parses_sample_config() {
+        let cfg: Config = serde_json::from_str(SAMPLE).unwrap();
+        assert_eq!(cfg.default_model.as_deref(), Some("sonnet"));
+        assert_eq!(cfg.models.len(), 2);
+        assert_eq!(cfg.providers["local"].wire, Wire::Openai);
+        assert_eq!(cfg.providers["anthropic"].wire, Wire::Anthropic);
+        assert_eq!(cfg.providers["local"].api_key_env, None);
+    }
+
+    #[test]
+    fn resolves_alias_and_reads_key_from_env() {
+        let cfg: Config = serde_json::from_str(SAMPLE).unwrap();
+        std::env::set_var("TH_TEST_KEY", "secret123");
+        let mut cfg = cfg;
+        cfg.providers.get_mut("anthropic").unwrap().api_key_env = Some("TH_TEST_KEY".into());
+        let m = cfg.resolve(Some("sonnet")).unwrap();
+        assert_eq!(m.model_id, "claude-sonnet-4-6");
+        assert_eq!(m.api_key.as_deref(), Some("secret123"));
+        assert_eq!(m.wire, Wire::Anthropic);
+        std::env::remove_var("TH_TEST_KEY");
+    }
+
+    #[test]
+    fn missing_key_env_is_an_error() {
+        let cfg: Config = serde_json::from_str(SAMPLE).unwrap();
+        let err = cfg.resolve(Some("sonnet")).unwrap_err();
+        assert!(err.contains("ANTHROPIC_API_KEY"), "{err}");
+    }
+
+    #[test]
+    fn unknown_alias_lists_configured_models() {
+        let cfg: Config = serde_json::from_str(SAMPLE).unwrap();
+        let err = cfg.resolve(Some("nope")).unwrap_err();
+        assert!(err.contains("qwen") && err.contains("sonnet"), "{err}");
+    }
+
+    #[test]
+    fn collects_api_key_envs_for_sandbox_stripping() {
+        let cfg: Config = serde_json::from_str(SAMPLE).unwrap();
+        let mut envs = cfg.api_key_envs();
+        envs.sort();
+        assert_eq!(envs, vec!["ANTHROPIC_API_KEY".to_string()]);
+    }
+
+    #[test]
+    fn tinyhand_config_env_takes_precedence() {
+        let dir = std::env::temp_dir().join(format!("th-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, SAMPLE).unwrap();
+        std::env::set_var("TINYHAND_CONFIG", &p);
+        let paths = Config::candidate_paths();
+        assert_eq!(paths[0], p);
+        let cfg = Config::load().unwrap();
+        assert_eq!(cfg.default_model.as_deref(), Some("sonnet"));
+        std::env::remove_var("TINYHAND_CONFIG");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

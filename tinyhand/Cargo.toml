@@ -1,0 +1,15 @@
+[package]
+name = "tinyhand"
+version = "0.1.0"
+edition = "2021"
+description = "Minimalist headless coding agent harness: one tool (bash), file-backed state, blocking I/O"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+nono = { version = "0.83.0", optional = true }
+
+[features]
+sandbox = ["dep:nono"]
