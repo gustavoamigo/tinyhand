@@ -6,7 +6,8 @@ file-backed state (`context.jsonl`), blocking I/O, zero framework bloat.
 - **Core harness** (`tinyhand/`): synchronous agent loop over
   `ureq` + `serde_json` + `std::thread`. No async runtime.
 - **ACP frontend** (`tinyhand --acp`): Agent Client Protocol v1 over
-  line-delimited JSON-RPC 2.0 on stdin/stdout (Zed / T3 Code compatible).
+  line-delimited JSON-RPC 2.0 on stdin/stdout. Verified end-to-end with
+  T3 Code (0.1.13); Zed is untested.
 - **Embedded sandbox** (`--features sandbox`): Landlock/Seatbelt
   capability enforcement via `nono`, applied in a `__exec` self-re-exec
   child with API-key environment stripping.
@@ -96,10 +97,42 @@ inside the sandbox.
 
 `tinyhand --acp` implements ACP v1: `initialize`, `session/new`,
 `session/prompt`, `session/cancel`, `session/list`, `session/load`,
-`session/set_model`, streaming `session/update` notifications, and
-conditional `elicitation/create` (the `ask_user` tool is only registered
-when the client advertises `elicitation.form`). Point Zed or T3 Code at
-the binary as an ACP agent.
+`session/set_config_option`, `session/set_model`, streaming
+`session/update` notifications, and conditional `elicitation/create`
+(the `ask_user` tool is only registered when the client advertises
+`elicitation.form`).
+
+Model selection follows ACP v1: the model selector is the `model` config
+option returned by `session/new` / `session/load`, and clients switch
+models with `session/set_config_option` (`{sessionId, configId: "model",
+value: <alias>}`). `session/set_model` is also accepted, since the spec
+names it; both share the same code path.
+
+Verified end-to-end with T3 Code 0.1.13 (a two-turn thread: write and
+run a script, then answer a follow-up from session history). Zed is
+untested. To register tinyhand in T3 Code, add a `providerInstances`
+entry to `<base-dir>/userdata/settings.json`:
+
+```json
+{
+  "providerInstances": {
+    "tinyhand": {
+      "driver": "acpRegistry",
+      "displayName": "tinyhand",
+      "enabled": true,
+      "config": {
+        "source": "local",
+        "commandPath": "/absolute/path/to/target/release/tinyhand",
+        "commandArgs": ["--acp"]
+      }
+    }
+  }
+}
+```
+
+Then run `t3 serve --base-dir <dir> --port <port> --host 127.0.0.1
+--no-browser` from a project directory containing `.tinyhand/config.json`
+and start a thread with `--provider tinyhand --model <alias>`.
 
 ## mcp-cli
 
@@ -127,6 +160,7 @@ cargo test --features sandbox         # adds Landlock enforcement tests
 cargo test -p mcp-cli                 # companion CLI (mock MCP servers)
 ```
 
-The e2e tests in `tinyhand/tests/e2e_local.rs` exercise the real local
-model server (`127.0.0.1:8094`) and skip automatically when it is
-unreachable.
+The e2e tests in `tinyhand/tests/e2e_local.rs` need the local model
+server at `127.0.0.1:8094` (see `.tinyhand/config.json`); they skip
+themselves automatically when it is unreachable, so the rest of the suite
+runs anywhere.

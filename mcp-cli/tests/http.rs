@@ -10,6 +10,7 @@ fn mcp_cli_bin() -> &'static str {
 struct HttpMock {
     child: Child,
     dir: std::path::PathBuf,
+    #[allow(dead_code)] // kept for readability; the port is baked into the config URL
     port: u16,
 }
 

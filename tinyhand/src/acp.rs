@@ -644,15 +644,14 @@ mod tests {
 
     #[test]
     fn iso8601_renders_known_timestamps() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let at = |secs: u64| SystemTimeUNIX(secs);
+        let at = |secs: u64| at_unix_epoch(secs);
         assert_eq!(at(0), "1970-01-01T00:00:00Z");
         assert_eq!(at(1_700_000_000), "2023-11-14T22:13:20Z");
-        assert_eq!(at(1_735_689_540), "2024-12-31T23:59:00Z" );
+        assert_eq!(at(1_735_689_540), "2024-12-31T23:59:00Z");
         assert_eq!(at(1_704_067_199), "2023-12-31T23:59:59Z");
     }
 
-    fn SystemTimeUNIX(secs: u64) -> String {
+    fn at_unix_epoch(secs: u64) -> String {
         iso8601(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
     }
 }

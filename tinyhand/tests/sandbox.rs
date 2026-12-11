@@ -5,7 +5,9 @@ mod common;
 
 use std::process::Command;
 
-use common::{bash_response, text_response, write_config};
+#[cfg(feature = "sandbox")]
+use common::bash_response;
+use common::{text_response, write_config};
 
 fn tinyhand_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tinyhand")
@@ -153,6 +155,7 @@ fn exec_without_sandbox_feature_just_runs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "sandbox")]
 fn dirs_home() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
