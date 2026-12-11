@@ -35,6 +35,10 @@ fn single_shot_runs_bash_tool_and_persists_context() {
 
     let out = run_cli(&dir, &config, &["create marker.txt"]);
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    // Item G: the session path is announced on stderr so users can resume.
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("tinyhand: session:"), "{stderr}");
+    assert!(stderr.contains(".tinyhand/sessions"), "{stderr}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("All done."), "stdout: {stdout}");
     assert!(dir.join("marker.txt").is_file(), "bash tool did not run");

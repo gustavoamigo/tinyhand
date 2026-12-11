@@ -111,9 +111,91 @@ fn initialize_negotiates_and_advertises_capabilities() {
     let res = client.await_response(1, &mut updates);
     assert_eq!(res["result"]["protocolVersion"], 1);
     assert_eq!(res["result"]["agentCapabilities"]["loadSession"], true);
-    // The model selector must be advertised as configOptions.
+    // session/list must be advertised (item D).
+    assert_eq!(res["result"]["agentCapabilities"]["sessionCapabilities"]["list"], json!({}));
+    // configOptions belongs in session/new / session/load, not initialize.
+    assert!(res["result"].get("configOptions").is_none(), "{res}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_new_config_options_follow_acp_schema() {
+    // Item A: the model selector is a select SessionConfigOption with the
+    // exact required fields.
+    let dir = tmpdir("cfgopts");
+    let mock = common::MockProvider::start(vec![]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["second"] = serde_json::json!({ "provider": "mock", "id": "mock-model" });
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let opts = new["result"]["configOptions"].as_array().expect("configOptions");
+    assert_eq!(opts.len(), 1);
+    let opt = &opts[0];
+    assert_eq!(opt["id"], "model");
+    assert_eq!(opt["name"], "Model");
+    assert_eq!(opt["category"], "model");
+    assert_eq!(opt["type"], "select");
+    assert_eq!(opt["currentValue"], "mock");
+    let options = opt["options"].as_array().expect("options");
+    assert_eq!(options.len(), 2);
+    for o in options {
+        assert!(o["value"].is_string() && o["name"].is_string(), "{o}");
+    }
+    assert!(options.iter().any(|o| o["value"] == "mock"));
+    assert!(options.iter().any(|o| o["value"] == "second"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_config_option_switches_model_and_returns_full_list() {
+    // Item B: session/set_config_option { sessionId, configId, value } ->
+    // { configOptions: [... with the new currentValue] }.
+    let dir = tmpdir("setcfgopt");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["second"] = serde_json::json!({ "provider": "mock", "id": "mock-model" });
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.request(
+        3,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": "model", "value": "second" }),
+    );
+    let res = client.await_response(3, &mut updates);
+    assert!(res.get("error").is_none(), "{res}");
     let opts = res["result"]["configOptions"].as_array().expect("configOptions");
-    assert!(opts.iter().any(|o| o["categoryId"] == "model" && o["id"] == "model"), "{opts:?}");
+    assert_eq!(opts[0]["currentValue"], "second");
+    assert_eq!(opts[0]["options"].as_array().unwrap().len(), 2);
+
+    // Unknown config option id is an error.
+    client.request(
+        4,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": "theme", "value": "dark" }),
+    );
+    let res = client.await_response(4, &mut updates);
+    assert!(res.get("error").is_some());
+
+    // The session still works after the switch.
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "hi" } ] }),
+    );
+    let res = client.await_response(5, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -144,7 +226,9 @@ fn prompt_streams_updates_and_returns_end_turn() {
         .and_then(|m| m["modelId"].as_str())
         .expect("availableModels entries need modelId");
     assert_eq!(model_id, "mock");
-    assert!(new["result"]["configOptions"].is_array());
+    let opts = new["result"]["configOptions"].as_array().expect("configOptions");
+    assert_eq!(opts[0]["type"], "select");
+    assert_eq!(opts[0]["currentValue"], "mock");
 
     client.request(
         3,
@@ -241,6 +325,9 @@ fn elicitation_create_round_trip_for_ask_user() {
         .as_str()
         .unwrap()
         .contains("Which color?"));
+    // Item C: sessionId and mode are required by the ACP schema.
+    assert_eq!(elicitation["params"]["sessionId"], session_id.as_str());
+    assert_eq!(elicitation["params"]["mode"], "form");
     // Answer the elicitation.
     client.send(json!({
         "jsonrpc": "2.0",
@@ -465,6 +552,9 @@ fn session_load_registers_session_and_prompt_works() {
     );
     let res = client.await_response(2, &mut updates2);
     assert!(res.get("error").is_none(), "{res}");
+    // Item A: session/load returns the configOptions too.
+    let opts = res["result"]["configOptions"].as_array().expect("configOptions");
+    assert_eq!(opts[0]["id"], "model");
     let kinds: Vec<String> = updates2
         .iter()
         .map(|u| u["params"]["update"]["sessionUpdate"].as_str().unwrap_or("").to_string())
@@ -504,14 +594,62 @@ fn session_list_uses_cwd_param() {
     let mut updates2 = Vec::new();
     client.request(2, "session/list", json!({ "cwd": other.to_string_lossy() }));
     let res = client.await_response(2, &mut updates2);
-    assert!(
-        res["result"]["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["sessionId"] == "elsewhere"),
-        "{res}"
-    );
+    let sessions = res["result"]["sessions"].as_array().unwrap();
+    let entry = sessions
+        .iter()
+        .find(|s| s["sessionId"] == "elsewhere")
+        .unwrap_or_else(|| panic!("elsewhere not listed: {res}"));
+    // Item D: SessionInfo = sessionId + cwd required, title/updatedAt
+    // optional; no extra "name" field.
+    assert!(entry["cwd"].is_string(), "{entry}");
+    assert!(entry.get("name").is_none(), "SessionInfo must not carry 'name': {entry}");
+    assert!(entry["title"].is_string(), "{entry}");
+    let ts = entry["updatedAt"].as_str().expect("updatedAt from mtime");
+    assert!(ts.ends_with('Z') && ts.contains('T'), "{ts}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&other);
+}
+
+#[test]
+fn elicitation_decline_reaches_model_as_declined() {
+    // Item C: the decline action is "decline"; the model must be told.
+    let dir = tmpdir("elicit-decline");
+    let mock = common::MockProvider::start(vec![
+        ask_user_response("q1", "Proceed?"),
+        text_response("understood"),
+    ]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(
+        1,
+        "initialize",
+        json!({ "protocolVersion": 1, "clientCapabilities": { "elicitation": { "form": {} } } }),
+    );
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "ask me" } ] }),
+    );
+    let elicitation = client.await_request("elicitation/create");
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "id": elicitation["id"],
+        "result": { "action": "decline" }
+    }));
+    let res = client.await_response(3, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    let session_file = dir.join(".tinyhand/sessions").join(format!("{session_id}.jsonl"));
+    let msgs = common::read_jsonl(&session_file);
+    let tool_msg = msgs.iter().find(|m| m["role"] == "tool").expect("tool message");
+    assert!(
+        tool_msg["content"].as_str().unwrap().contains("declined"),
+        "{}",
+        tool_msg["content"]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

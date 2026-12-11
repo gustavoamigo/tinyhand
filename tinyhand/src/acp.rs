@@ -36,16 +36,71 @@ struct SessionHandle {
     busy: Arc<AtomicBool>,
 }
 
-/// The model selector advertised via `configOptions` (initialize + session/new).
-fn config_options() -> Value {
+/// The model selector as an ACP v1 `SessionConfigOption` (select), as
+/// returned by `session/new` and `session/load`.
+fn config_options(shared: &Shared, current: Option<&str>) -> Value {
+    let current = current
+        .or(shared.config.default_model.as_deref())
+        .unwrap_or("");
+    let options: Vec<Value> = shared
+        .config
+        .models
+        .iter()
+        .map(|(k, def)| {
+            json!({
+                "value": k,
+                "name": format!("{k} ({})", def.id),
+                "description": format!("alias {k}"),
+            })
+        })
+        .collect();
     json!([
         {
-            "categoryId": "model",
             "id": "model",
             "name": "Model",
-            "description": "The model alias used for this session"
+            "category": "model",
+            "type": "select",
+            "currentValue": current,
+            "options": options,
         }
     ])
+}
+
+/// Switch a session's model alias; errors on unknown session/model.
+fn switch_model(shared: &mut Shared, session_id: &str, alias: &str) -> Result<(), String> {
+    if !shared.config.models.contains_key(alias) {
+        return Err(format!("unknown model '{alias}'"));
+    }
+    match shared.sessions.get_mut(session_id) {
+        Some(s) => {
+            s.model_alias = Some(alias.to_string());
+            Ok(())
+        }
+        None => Err("unknown session".into()),
+    }
+}
+
+/// ISO 8601 (UTC) rendering of a `SystemTime`, e.g. for SessionInfo.updatedAt.
+fn iso8601(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y0 + 1 } else { y0 };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
 struct Shared {
@@ -154,6 +209,8 @@ impl Frontend for AcpFrontend {
             "id": id,
             "method": "elicitation/create",
             "params": {
+                "sessionId": self.session_id,
+                "mode": "form",
                 "message": question,
                 "requestedSchema": {
                     "type": "object",
@@ -176,6 +233,7 @@ impl Frontend for AcpFrontend {
                         Some(answer.unwrap_or_else(|| "(empty answer)".into()))
                     }
                     "decline" => Some("[user declined to answer]".into()),
+                    "cancel" => Some("[elicitation cancelled; no answer provided]".into()),
                     other => Some(format!("[elicitation {other}; no answer provided]")),
                 }
             }
@@ -259,10 +317,10 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     "protocolVersion": PROTOCOL_VERSION,
                     "agentCapabilities": {
                         "loadSession": true,
+                        "sessionCapabilities": { "list": {} },
                         "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true }
                     },
                     "agentInfo": { "name": "tinyhand", "title": "tinyhand", "version": env!("CARGO_PKG_VERSION") },
-                    "configOptions": config_options(),
                 }),
             );
         }
@@ -301,28 +359,51 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 shared.sessions.insert(session_id.clone(), handle);
                 json!({ "availableModels": available, "currentModelId": current })
             };
+            let config_options = {
+                let shared = acp.shared.lock().unwrap();
+                let current = shared
+                    .sessions
+                    .get(&session_id)
+                    .and_then(|s| s.model_alias.clone());
+                config_options(&shared, current.as_deref())
+            };
             acp.respond(id, json!({
                 "sessionId": session_id,
                 "models": models,
-                "configOptions": config_options(),
+                "configOptions": config_options,
             }));
         }
         "session/set_model" => {
             let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
             let model_id = params.get("modelId").and_then(|s| s.as_str()).unwrap_or("");
-            let known = acp.shared.lock().unwrap().config.models.contains_key(model_id);
-            if !known {
-                acp.error(id, -32602, format!("unknown model '{model_id}'"));
+            let mut shared = acp.shared.lock().unwrap();
+            if let Err(e) = switch_model(&mut shared, session_id, model_id) {
+                acp.error(id, -32602, e);
                 return;
             }
-            match acp.shared.lock().unwrap().sessions.get_mut(session_id) {
-                Some(s) => s.model_alias = Some(model_id.to_string()),
-                None => {
-                    acp.error(id, -32602, "unknown session".into());
-                    return;
-                }
-            }
             acp.respond(id, json!({}));
+        }
+        "session/set_config_option" => {
+            // ACP v1 option changes: { sessionId, configId, value } ->
+            // { configOptions: [...with the new currentValue] }.
+            let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
+            let config_id = params.get("configId").and_then(|s| s.as_str()).unwrap_or("");
+            let value = params.get("value").and_then(|s| s.as_str()).unwrap_or("");
+            if config_id != "model" {
+                acp.error(id, -32602, format!("unknown config option '{config_id}'"));
+                return;
+            }
+            let mut shared = acp.shared.lock().unwrap();
+            if let Err(e) = switch_model(&mut shared, session_id, value) {
+                acp.error(id, -32602, e);
+                return;
+            }
+            let current = shared
+                .sessions
+                .get(session_id)
+                .and_then(|s| s.model_alias.clone());
+            let opts = config_options(&shared, current.as_deref());
+            acp.respond(id, json!({ "configOptions": opts }));
         }
         "session/prompt" => {
             let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("").to_string();
@@ -427,7 +508,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
             let pending: Vec<Sender<Value>> = shared.pending.drain().map(|(_, tx)| tx).collect();
             drop(shared);
             for tx in pending {
-                let _ = tx.send(json!({ "action": "cancelled" }));
+                let _ = tx.send(json!({ "action": "cancel" }));
             }
             acp.respond(id, json!({}));
         }
@@ -446,14 +527,30 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     let p = e.path();
                     if p.extension().and_then(|x| x.to_str()) == Some("jsonl") {
                         let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                        sessions.push(json!({ "cwd": cwd.to_string_lossy(), "name": name, "sessionId": name }));
+                        let updated_at = std::fs::metadata(&p)
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .map(iso8601);
+                        let mut entry = json!({
+                            "sessionId": name,
+                            "cwd": cwd.to_string_lossy(),
+                            "title": name,
+                        });
+                        if let Some(ts) = updated_at {
+                            entry["updatedAt"] = json!(ts);
+                        }
+                        sessions.push(entry);
                     }
                 }
             }
             // Plus any in-memory sessions not yet on disk under that dir.
             for (sid, s) in acp.shared.lock().unwrap().sessions.iter() {
                 if !sessions.iter().any(|x| x["sessionId"] == *sid) {
-                    sessions.push(json!({ "cwd": s.cwd.to_string_lossy(), "name": sid, "sessionId": sid }));
+                    sessions.push(json!({
+                        "sessionId": sid,
+                        "cwd": s.cwd.to_string_lossy(),
+                        "title": sid,
+                    }));
                 }
             }
             acp.respond(id, json!({ "sessions": sessions }));
@@ -486,7 +583,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 }
             };
             // Register the loaded session so session/prompt works on it.
-            {
+            let config_options = {
                 let mut shared = acp.shared.lock().unwrap();
                 shared.sessions.entry(session_id.to_string()).or_insert_with(|| SessionHandle {
                     cwd,
@@ -496,7 +593,12 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     child: Arc::new(Mutex::new(None)),
                     busy: Arc::new(AtomicBool::new(false)),
                 });
-            }
+                let current = shared
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.model_alias.clone());
+                config_options(&shared, current.as_deref())
+            };
             // Replay entries as session/update chunks.
             for m in agent::load_context(&path) {
                 match m.role.as_str() {
@@ -530,8 +632,27 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     _ => {}
                 }
             }
-            acp.respond(id, json!({}));
+            acp.respond(id, json!({ "configOptions": config_options }));
         }
         other => acp.error(id, -32601, format!("method not found: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso8601_renders_known_timestamps() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let at = |secs: u64| SystemTimeUNIX(secs);
+        assert_eq!(at(0), "1970-01-01T00:00:00Z");
+        assert_eq!(at(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(at(1_735_689_540), "2024-12-31T23:59:00Z" );
+        assert_eq!(at(1_704_067_199), "2023-12-31T23:59:59Z");
+    }
+
+    fn SystemTimeUNIX(secs: u64) -> String {
+        iso8601(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
     }
 }

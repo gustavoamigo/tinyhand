@@ -86,6 +86,8 @@ fn main() {
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let session_path = session.unwrap_or_else(|| agent::new_session_path(&cwd));
+    // Tell the user where the transcript lives so they can resume with --session.
+    eprintln!("tinyhand: session: {}", session_path.display());
 
     let mut agent = Agent::new(cfg, model, session_path.clone(), cwd.clone());
     let cancel = AtomicBool::new(false);

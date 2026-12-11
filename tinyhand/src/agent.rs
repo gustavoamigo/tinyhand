@@ -400,31 +400,55 @@ const PIPE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 /// Create one pipe shared by the child's stdout and stderr so combined
 /// output keeps its real interleaving. Returns the parent's read end and
 /// a `Stdio` for the child's write end.
+/// Create a pipe with both ends close-on-exec atomically. On Linux this is
+/// `pipe2(O_CLOEXEC)`; elsewhere `pipe()` + `fcntl` (a tiny race window
+/// remains there, but fork+exec from other threads is not a thing we do).
+#[cfg(unix)]
+fn pipe_cloexec() -> std::io::Result<[i32; 2]> {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn pipe2(fds: *mut i32, flags: i32) -> i32;
+        }
+        const O_CLOEXEC: i32 = 0o2000000;
+        let mut fds = [0i32; 2];
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(fds)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        extern "C" {
+            fn pipe(fds: *mut i32) -> i32;
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_SETFD: i32 = 2;
+        const FD_CLOEXEC: i32 = 1;
+        let mut fds = [0i32; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in fds {
+            unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+        }
+        Ok(fds)
+    }
+}
+
 #[cfg(unix)]
 fn make_merged_pipe() -> std::io::Result<(std::fs::File, Stdio, Stdio)> {
     use std::os::fd::{FromRawFd, OwnedFd};
     extern "C" {
-        fn pipe(fds: *mut i32) -> i32;
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
         fn dup(fd: i32) -> i32;
     }
-    const F_SETFD: i32 = 2;
-    const FD_CLOEXEC: i32 = 1;
-    let mut fds = [0i32; 2];
-    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    let fds = pipe_cloexec()?;
+    // dup preserves FD_CLOEXEC; std clears it on the child's copy.
     let write_dup = unsafe { dup(fds[1]) };
     if write_dup < 0 {
         return Err(std::io::Error::last_os_error());
     }
     unsafe {
-        // CLOEXEC in the parent so later spawns don't inherit the ends;
-        // std clears it on the dup the child receives via Stdio::from.
-        for fd in fds {
-            fcntl(fd, F_SETFD, FD_CLOEXEC);
-        }
-        fcntl(write_dup, F_SETFD, FD_CLOEXEC);
         let read_file = std::fs::File::from_raw_fd(fds[0]);
         let stdout_stdio = Stdio::from(OwnedFd::from_raw_fd(write_dup));
         let stderr_stdio = Stdio::from(OwnedFd::from_raw_fd(fds[1]));
@@ -481,6 +505,9 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
     // holds the pipe open (it keeps running; we just return what we have).
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let done = Arc::new((Mutex::new(0u32), std::sync::Condvar::new()));
+    // Once exec_bash returns past the grace period, readers keep draining
+    // the pipe (so a background writer never blocks) but discard the data.
+    let collecting = Arc::new(AtomicBool::new(true));
     let readers_expected = if merged_reader.is_some() { 1 } else { 2 };
 
     #[cfg(unix)]
@@ -488,12 +515,17 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
         let mut reader = merged_reader.unwrap();
         let buf2 = buf.clone();
         let done2 = done.clone();
+        let collecting2 = collecting.clone();
         std::thread::spawn(move || {
             let mut chunk = [0u8; 8192];
             loop {
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => buf2.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        if collecting2.load(Ordering::Relaxed) {
+                            buf2.lock().unwrap().extend_from_slice(&chunk[..n]);
+                        }
+                    }
                 }
             }
             let (lock, cv) = &*done2;
@@ -508,12 +540,17 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
         for mut pipe in [stdout, stderr].into_iter() {
             let buf2 = buf.clone();
             let done2 = done.clone();
+            let collecting2 = collecting.clone();
             std::thread::spawn(move || {
                 let mut chunk = [0u8; 8192];
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
-                        Ok(n) => buf2.lock().unwrap().extend_from_slice(&chunk[..n]),
+                        Ok(n) => {
+                            if collecting2.load(Ordering::Relaxed) {
+                                buf2.lock().unwrap().extend_from_slice(&chunk[..n]);
+                            }
+                        }
                     }
                 }
                 let (lock, cv) = &*done2;
@@ -553,6 +590,9 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
                 .0;
         }
     }
+    // Stop collecting: late writes from a lingering background process are
+    // drained (so its writes never block) but discarded.
+    collecting.store(false, Ordering::Relaxed);
     let out = buf.lock().unwrap().clone();
     *opts.child_slot.lock().unwrap() = None;
     Ok(BashResult {
