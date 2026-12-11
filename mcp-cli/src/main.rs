@@ -35,7 +35,7 @@ const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 // Configuration
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 pub struct ServerDef {
     /// stdio transport: command to spawn.
     pub command: Option<String>,
@@ -95,13 +95,39 @@ pub fn load_servers() -> Result<BTreeMap<String, ServerDef>, String> {
 // Lazy daemon plumbing
 // ---------------------------------------------------------------------------
 
-/// FNV-1a 64-bit hash of the server name (no dependency needed).
-fn socket_path(server: &str) -> PathBuf {
+/// FNV-1a 64-bit hash (no dependency needed).
+fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in server.bytes() {
-        hash ^= b as u64;
+    for b in bytes {
+        hash ^= *b as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
+    hash
+}
+
+#[cfg(unix)]
+fn user_id() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+#[cfg(not(unix))]
+fn user_id() -> u32 {
+    0
+}
+
+/// Socket path for a server. The name hashes the server's *full definition*
+/// plus the user id, so two projects defining a server with the same name
+/// (but different commands) get separate daemons, an edited config gets a
+/// fresh daemon, and one user's socket never collides with another's.
+fn socket_path(server: &str, def: &ServerDef) -> PathBuf {
+    let canonical = serde_json::to_string(def).unwrap_or_default();
+    let mut material = format!("{}\0{}", user_id(), server);
+    material.push('\0');
+    material.push_str(&canonical);
+    let hash = fnv1a(material.as_bytes());
     PathBuf::from(format!("/tmp/mcp-cli-{hash:016x}.sock"))
 }
 
@@ -110,7 +136,7 @@ fn daemon_alive(path: &std::path::Path) -> bool {
 }
 
 /// Spawn the detached daemon for `server` and wait for its socket.
-fn spawn_daemon(server: &str) -> Result<(), String> {
+fn spawn_daemon(server: &str, def: &ServerDef) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = Command::new(exe);
     cmd.args(["__daemon", server])
@@ -129,7 +155,7 @@ fn spawn_daemon(server: &str) -> Result<(), String> {
         }
     }
     cmd.spawn().map_err(|e| format!("cannot spawn daemon: {e}"))?;
-    let path = socket_path(server);
+    let path = socket_path(server, def);
     let deadline = std::time::Instant::now() + DAEMON_STARTUP_TIMEOUT;
     while std::time::Instant::now() < deadline {
         if daemon_alive(&path) {
@@ -151,10 +177,10 @@ unsafe fn libc_setsid() {
 }
 
 /// Send one JSON-line request to the server's daemon, starting it lazily.
-fn daemon_request(server: &str, request: Value) -> Result<Value, String> {
-    let path = socket_path(server);
+fn daemon_request(server: &str, def: &ServerDef, request: Value) -> Result<Value, String> {
+    let path = socket_path(server, def);
     if !daemon_alive(&path) {
-        spawn_daemon(server)?;
+        spawn_daemon(server, def)?;
     }
     let mut stream = UnixStream::connect(&path)
         .map_err(|e| format!("cannot connect to daemon socket: {e}"))?;
@@ -168,7 +194,7 @@ fn daemon_request(server: &str, request: Value) -> Result<Value, String> {
         .map_err(|e| format!("daemon write failed: {e}"))?;
     stream.flush().ok();
     let mut response = String::new();
-    BufReader::new(stream.take_read_timeout())
+    BufReader::new(stream)
         .read_line(&mut response)
         .map_err(|e| format!("daemon read failed: {e}"))?;
     let v: Value = serde_json::from_str(&response)
@@ -177,16 +203,6 @@ fn daemon_request(server: &str, request: Value) -> Result<Value, String> {
         return Err(err.as_str().unwrap_or("daemon error").to_string());
     }
     Ok(v.get("result").cloned().unwrap_or(Value::Null))
-}
-
-// Small shim so BufReader doesn't consume the stream.
-trait TakeReadTimeout {
-    fn take_read_timeout(self) -> Self;
-}
-impl TakeReadTimeout for UnixStream {
-    fn take_read_timeout(self) -> Self {
-        self
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -329,7 +345,7 @@ fn daemon_main(server: &str) -> ! {
                 std::process::exit(1);
             }
         };
-        let path = socket_path(server);
+        let path = socket_path(server, def);
         let _ = std::fs::remove_file(&path);
         let listener = match UnixListener::bind(&path) {
             Ok(l) => l,
@@ -338,6 +354,12 @@ fn daemon_main(server: &str) -> ! {
                 std::process::exit(1);
             }
         };
+        // Owner-only: no other user on the machine may connect.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         let (tx, rx) = mpsc::channel::<(UnixStream, Value)>();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -429,8 +451,8 @@ pub fn unknown_subcommand_hint(word: &str) -> String {
     }
 }
 
-fn list_tools(server: &str) -> Result<Vec<Value>, String> {
-    let result = daemon_request(server, json!({ "method": "list" }))?;
+fn list_tools(server: &str, def: &ServerDef) -> Result<Vec<Value>, String> {
+    let result = daemon_request(server, def, json!({ "method": "list" }))?;
     Ok(result["tools"].as_array().cloned().unwrap_or_default())
 }
 
@@ -442,8 +464,8 @@ fn cmd_list(servers: &BTreeMap<String, ServerDef>) -> i32 {
         return 0;
     }
     let mut failed = 0;
-    for (name, _) in servers {
-        match list_tools(name) {
+    for (name, def) in servers {
+        match list_tools(name, def) {
             Ok(tools) => {
                 let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
                 println!("{name}: {}", names.join(", "));
@@ -473,7 +495,7 @@ fn cmd_info(servers: &BTreeMap<String, ServerDef>, args: &[String]) -> i32 {
         eprintln!("mcp-cli: unknown server '{server}'");
         return 2;
     }
-    match daemon_request(&server, json!({ "method": "info", "tool": tool })) {
+    match daemon_request(&server, &servers[&server], json!({ "method": "info", "tool": tool })) {
         Ok(info) => {
             println!("# {server}/{tool}");
             if let Some(d) = info["description"].as_str() {
@@ -494,8 +516,8 @@ fn cmd_info(servers: &BTreeMap<String, ServerDef>, args: &[String]) -> i32 {
 fn cmd_grep(servers: &BTreeMap<String, ServerDef>, pattern: &str) -> i32 {
     let needle = pattern.to_lowercase();
     let mut hits = 0;
-    for name in servers.keys() {
-        if let Ok(tools) = list_tools(name) {
+    for (name, def) in servers {
+        if let Ok(tools) = list_tools(name, def) {
             for t in &tools {
                 let tname = t["name"].as_str().unwrap_or("");
                 let desc = t["description"].as_str().unwrap_or("");
@@ -517,19 +539,46 @@ fn cmd_call(servers: &BTreeMap<String, ServerDef>, args: &[String]) -> i32 {
         eprintln!("mcp-cli: expected <server> <tool> [json]");
         return 2;
     }
-    let (server, tool) = match parse_target(&args[..args.len().min(2)]) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("mcp-cli: {e}");
-            return 2;
-        }
+    // Accept `<server> <tool> [json]`, `<server>/<tool> [json]`, and
+    // `<server>/<tool>` (JSON then comes from stdin).
+    let (server, tool, json_arg): (String, String, Option<String>) = match args.len() {
+        1 => match args[0].split_once('/') {
+            Some((s, t)) if !s.is_empty() && !t.is_empty() => {
+                (s.to_string(), t.to_string(), None)
+            }
+            _ => {
+                eprintln!("mcp-cli: expected <server> <tool> [json] or <server>/<tool> [json]");
+                return 2;
+            }
+        },
+        2 if args[0].contains('/') => match args[0].split_once('/') {
+            Some((s, t)) if !s.is_empty() && !t.is_empty() => {
+                (s.to_string(), t.to_string(), Some(args[1].clone()))
+            }
+            _ => {
+                eprintln!("mcp-cli: invalid <server>/<tool> target");
+                return 2;
+            }
+        },
+        n if n >= 2 => (args[0].clone(), args[1].clone(), args.get(2).cloned()),
+        _ => unreachable!(),
     };
     if !servers.contains_key(&server) {
         eprintln!("mcp-cli: unknown server '{server}'");
         return 2;
     }
-    let arguments: Value = if args.len() >= 3 {
-        serde_json::from_str(&args[2]).unwrap_or(Value::Null)
+    let arguments: Value = if let Some(raw) = json_arg {
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) if v.is_object() => v,
+            Ok(_) => {
+                eprintln!("mcp-cli: tool arguments must be a JSON object");
+                return 2;
+            }
+            Err(e) => {
+                eprintln!("mcp-cli: invalid JSON argument: {e}");
+                return 2;
+            }
+        }
     } else {
         // Read JSON from stdin when omitted.
         let mut text = String::new();
@@ -538,8 +587,12 @@ fn cmd_call(servers: &BTreeMap<String, ServerDef>, args: &[String]) -> i32 {
         if trimmed.is_empty() {
             json!({})
         } else {
-            match serde_json::from_str(trimmed) {
-                Ok(v) => v,
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) if v.is_object() => v,
+                Ok(_) => {
+                    eprintln!("mcp-cli: tool arguments must be a JSON object");
+                    return 2;
+                }
                 Err(e) => {
                     eprintln!("mcp-cli: invalid JSON on stdin: {e}");
                     return 2;
@@ -547,13 +600,9 @@ fn cmd_call(servers: &BTreeMap<String, ServerDef>, args: &[String]) -> i32 {
             }
         }
     };
-    let arguments = if arguments.is_object() {
-        arguments
-    } else {
-        json!({ "value": arguments })
-    };
     match daemon_request(
         &server,
+        &servers[&server],
         json!({ "method": "call", "tool": tool, "arguments": arguments }),
     ) {
         Ok(result) => {
@@ -624,13 +673,33 @@ mod tests {
         assert_eq!(v.mcp_servers["remote"].url.as_deref(), Some("https://example.com/mcp"));
     }
 
+    fn def(command: &str) -> ServerDef {
+        serde_json::from_value(serde_json::json!({ "command": command })).unwrap()
+    }
+
     #[test]
     fn socket_paths_are_stable_and_distinct() {
-        let a = socket_path("alpha");
-        let b = socket_path("beta");
+        let d = def("server-a");
+        let a = socket_path("alpha", &d);
+        let b = socket_path("beta", &d);
         assert_ne!(a, b);
-        assert_eq!(a, socket_path("alpha"));
+        assert_eq!(a, socket_path("alpha", &d));
         assert!(a.to_string_lossy().starts_with("/tmp/mcp-cli-"));
+    }
+
+    #[test]
+    fn socket_path_depends_on_full_server_definition() {
+        // Same server name, different commands => different daemons, so two
+        // projects can each define their own "github" server.
+        let g1 = def("github-mcp-v1");
+        let g2 = def("github-mcp-v2");
+        assert_ne!(socket_path("github", &g1), socket_path("github", &g2));
+        // Same name and command => same socket.
+        assert_eq!(socket_path("github", &g1), socket_path("github", &def("github-mcp-v1")));
+        // Different args also change the socket.
+        let g3: ServerDef =
+            serde_json::from_value(serde_json::json!({ "command": "github-mcp-v1", "args": ["--x"] })).unwrap();
+        assert_ne!(socket_path("github", &g1), socket_path("github", &g3));
     }
 
     #[test]

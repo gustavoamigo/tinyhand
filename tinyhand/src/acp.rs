@@ -32,6 +32,20 @@ struct SessionHandle {
     model_alias: Option<String>,
     cancel: Arc<AtomicBool>,
     child: Arc<Mutex<Option<ChildPid>>>,
+    /// True while a session/prompt is running, so a second prompt is rejected.
+    busy: Arc<AtomicBool>,
+}
+
+/// The model selector advertised via `configOptions` (initialize + session/new).
+fn config_options() -> Value {
+    json!([
+        {
+            "categoryId": "model",
+            "id": "model",
+            "name": "Model",
+            "description": "The model alias used for this session"
+        }
+    ])
 }
 
 struct Shared {
@@ -150,15 +164,23 @@ impl Frontend for AcpFrontend {
         }));
         match rx.recv() {
             Ok(v) => {
-                let answer = v
-                    .get("content")
-                    .and_then(|c| c.get("answer"))
-                    .and_then(|a| a.as_str())
-                    .map(String::from)
-                    .or_else(|| v.get("answer").and_then(|a| a.as_str()).map(String::from));
-                Some(answer.unwrap_or_else(|| "(empty answer)".into()))
+                let action = v.get("action").and_then(|a| a.as_str()).unwrap_or("accept");
+                match action {
+                    "accept" => {
+                        let answer = v
+                            .get("content")
+                            .and_then(|c| c.get("answer"))
+                            .and_then(|a| a.as_str())
+                            .map(String::from)
+                            .or_else(|| v.get("answer").and_then(|a| a.as_str()).map(String::from));
+                        Some(answer.unwrap_or_else(|| "(empty answer)".into()))
+                    }
+                    "decline" => Some("[user declined to answer]".into()),
+                    other => Some(format!("[elicitation {other}; no answer provided]")),
+                }
             }
-            Err(_) => None,
+            // Sender dropped without a response (e.g. session cancelled).
+            Err(_) => Some("[elicitation cancelled; no answer provided]".into()),
         }
     }
 }
@@ -239,7 +261,8 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                         "loadSession": true,
                         "promptCapabilities": { "image": false, "audio": false, "embeddedContext": true }
                     },
-                    "agentInfo": { "name": "tinyhand", "title": "tinyhand", "version": env!("CARGO_PKG_VERSION") }
+                    "agentInfo": { "name": "tinyhand", "title": "tinyhand", "version": env!("CARGO_PKG_VERSION") },
+                    "configOptions": config_options(),
                 }),
             );
         }
@@ -257,6 +280,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 model_alias: None,
                 cancel: Arc::new(AtomicBool::new(false)),
                 child: Arc::new(Mutex::new(None)),
+                busy: Arc::new(AtomicBool::new(false)),
             };
             let models = {
                 let mut shared = acp.shared.lock().unwrap();
@@ -264,14 +288,24 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     .config
                     .models
                     .keys()
-                    .map(|k| json!({ "name": format!("{k} ({})", shared.config.models[k].id), "description": format!("alias {k}") }))
+                    .map(|k| {
+                        json!({
+                            "modelId": k,
+                            "name": format!("{k} ({})", shared.config.models[k].id),
+                            "description": format!("alias {k}"),
+                        })
+                    })
                     .collect();
                 let current = shared.config.default_model.clone().unwrap_or_default();
                 handle.model_alias = Some(current.clone());
                 shared.sessions.insert(session_id.clone(), handle);
                 json!({ "availableModels": available, "currentModelId": current })
             };
-            acp.respond(id, json!({ "sessionId": session_id, "models": models }));
+            acp.respond(id, json!({
+                "sessionId": session_id,
+                "models": models,
+                "configOptions": config_options(),
+            }));
         }
         "session/set_model" => {
             let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
@@ -305,28 +339,37 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 })
                 .unwrap_or_default();
 
-            let (cwd, session_path, cancel, model_alias, form_elicitation) = {
+            let (cwd, session_path, cancel, model_alias, form_elicitation, busy) = {
                 let shared = acp.shared.lock().unwrap();
                 match shared.sessions.get(&session_id) {
-                    Some(s) => (
-                        s.cwd.clone(),
-                        s.session_path.clone(),
-                        s.cancel.clone(),
-                        s.model_alias.clone(),
-                        shared.form_elicitation,
-                    ),
+                    Some(s) => {
+                        if s.busy.swap(true, Ordering::Relaxed) {
+                            acp.error(id, -32603, "a prompt is already running for this session".into());
+                            return;
+                        }
+                        (
+                            s.cwd.clone(),
+                            s.session_path.clone(),
+                            s.cancel.clone(),
+                            s.model_alias.clone(),
+                            shared.form_elicitation,
+                            s.busy.clone(),
+                        )
+                    }
                     None => {
                         acp.error(id, -32602, "unknown session".into());
                         return;
                     }
                 }
             };
+            // A fresh prompt starts from a clean cancel state.
+            cancel.store(false, Ordering::Relaxed);
 
             // Thread 2: run the agent loop off the reader thread so
             // session/cancel and elicitation responses keep flowing.
             let acp2 = acp.clone();
             let shared2 = acp.shared.clone();
-            let (tx, rx) = mpsc::channel::<Result<(), String>>();
+            let (tx, rx) = mpsc::channel::<Result<bool, String>>();
             std::thread::spawn(move || {
                 let config = shared2.lock().unwrap().config.clone();
                 let model = match config.resolve(model_alias.as_deref()) {
@@ -338,6 +381,8 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 };
                 let mut agent = Agent::new(config, model, session_path, cwd);
                 agent.include_ask_user = form_elicitation;
+                // The session's cancel flag must also interrupt exec_bash.
+                agent.set_cancel(cancel.clone());
                 let child_slot = {
                     let shared = shared2.lock().unwrap();
                     shared.sessions.get(&session_id).map(|s| s.child.clone())
@@ -358,28 +403,43 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
             // stays free to route elicitation responses and cancels.
             let acp3 = acp.clone();
             std::thread::spawn(move || {
-                match rx.recv() {
-                    Ok(Ok(())) => acp3.respond(id, json!({ "stopReason": "end_turn" })),
+                let outcome = rx.recv();
+                match outcome {
+                    Ok(Ok(true)) => acp3.respond(id, json!({ "stopReason": "end_turn" })),
+                    Ok(Ok(false)) => acp3.respond(id, json!({ "stopReason": "cancelled" })),
                     Ok(Err(e)) => acp3.error(id, -32603, e),
                     Err(_) => acp3.error(id, -32603, "agent thread died".into()),
                 }
+                busy.store(false, Ordering::Relaxed);
             });
         }
         "session/cancel" => {
             let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
-            let shared = acp.shared.lock().unwrap();
+            let mut shared = acp.shared.lock().unwrap();
             if let Some(s) = shared.sessions.get(session_id) {
                 s.cancel.store(true, Ordering::Relaxed);
                 if let Ok(Some(pid)) = s.child.lock().map(|mut c| c.take()) {
                     agent::kill_pid(pid.0);
                 }
             }
+            // Unblock any elicitation waiting on the user: a cancelled
+            // elicitation must reach the model, not hang forever.
+            let pending: Vec<Sender<Value>> = shared.pending.drain().map(|(_, tx)| tx).collect();
+            drop(shared);
+            for tx in pending {
+                let _ = tx.send(json!({ "action": "cancelled" }));
+            }
             acp.respond(id, json!({}));
         }
         "session/list" => {
             let mut sessions = Vec::new();
-            // Enumerate .tinyhand/sessions/*.jsonl under the cwd.
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            // Enumerate .tinyhand/sessions/*.jsonl under the client's cwd
+            // (falling back to the agent's process cwd).
+            let cwd = params
+                .get("cwd")
+                .and_then(|c| c.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let dir = cwd.join(".tinyhand/sessions");
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for e in entries.flatten() {
@@ -400,7 +460,13 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
         }
         "session/load" => {
             let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
-            // Find the context.jsonl: in-memory session, or scan sessions dir.
+            // The client sends the session's cwd; fall back to the process cwd.
+            let cwd = params
+                .get("cwd")
+                .and_then(|c| c.as_str())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            // Find the context.jsonl: in-memory session, or the sessions dir.
             let path: Option<PathBuf> = {
                 let shared = acp.shared.lock().unwrap();
                 shared.sessions.get(session_id).map(|s| s.session_path.clone())
@@ -408,7 +474,6 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
             let path = match path {
                 Some(p) => Some(p),
                 None => {
-                    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                     let candidate = cwd.join(".tinyhand/sessions").join(format!("{session_id}.jsonl"));
                     candidate.is_file().then_some(candidate)
                 }
@@ -420,6 +485,18 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     return;
                 }
             };
+            // Register the loaded session so session/prompt works on it.
+            {
+                let mut shared = acp.shared.lock().unwrap();
+                shared.sessions.entry(session_id.to_string()).or_insert_with(|| SessionHandle {
+                    cwd,
+                    session_path: path.clone(),
+                    model_alias: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    child: Arc::new(Mutex::new(None)),
+                    busy: Arc::new(AtomicBool::new(false)),
+                });
+            }
             // Replay entries as session/update chunks.
             for m in agent::load_context(&path) {
                 match m.role.as_str() {
@@ -456,58 +533,5 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
             acp.respond(id, json!({}));
         }
         other => acp.error(id, -32601, format!("method not found: {other}")),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::agent::Message;
-    use std::path::Path;
-
-    /// Drive the ACP dispatcher in-process with piped message handling.
-    fn drive(messages: Vec<Value>) -> Vec<Value> {
-        // We can't easily capture stdout, so tests exercise the pieces:
-        // session bookkeeping and JSON-RPC shaping via a scratch Acp with
-        // output redirected to a temp file is overkill; instead we test the
-        // pure helpers below. Integration tests cover the real stdio path.
-        let _ = messages;
-        Vec::new()
-    }
-
-    #[test]
-    fn prompt_blocks_are_joined() {
-        let params = json!({ "prompt": [ { "type": "text", "text": "hello " }, { "type": "text", "text": "world" } ] });
-        let text: String = params["prompt"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|b| b["type"] == "text")
-            .filter_map(|b| b["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(text, "hello \nworld");
-        drive(vec![]);
-    }
-
-    #[test]
-    fn elicitation_capability_detection() {
-        let with = json!({ "clientCapabilities": { "elicitation": { "form": {} } } });
-        assert_eq!(
-            with.get("clientCapabilities").map(|c| c.get("elicitation").map(|e| e.get("form").is_some()).unwrap_or(false)),
-            Some(true)
-        );
-        let without = json!({ "clientCapabilities": {} });
-        assert_eq!(
-            without.get("clientCapabilities").map(|c| c.get("elicitation").map(|e| e.get("form").is_some()).unwrap_or(false)),
-            Some(false)
-        );
-    }
-
-    #[test]
-    fn session_ids_derive_from_context_paths() {
-        let p = Path::new("/x/.tinyhand/sessions/session-abc.jsonl");
-        assert_eq!(p.file_stem().unwrap().to_str().unwrap(), "session-abc");
-        let _ = Message::user("x");
     }
 }

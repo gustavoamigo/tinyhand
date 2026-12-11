@@ -111,6 +111,9 @@ fn initialize_negotiates_and_advertises_capabilities() {
     let res = client.await_response(1, &mut updates);
     assert_eq!(res["result"]["protocolVersion"], 1);
     assert_eq!(res["result"]["agentCapabilities"]["loadSession"], true);
+    // The model selector must be advertised as configOptions.
+    let opts = res["result"]["configOptions"].as_array().expect("configOptions");
+    assert!(opts.iter().any(|o| o["categoryId"] == "model" && o["id"] == "model"), "{opts:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -129,11 +132,19 @@ fn prompt_streams_updates_and_returns_end_turn() {
     client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
     let new = client.await_response(2, &mut updates);
     let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
-    assert!(new["result"]["models"]["availableModels"]
+    let models = new["result"]["models"]["availableModels"]
         .as_array()
         .unwrap()
+        .clone();
+    assert!(models.iter().any(|m| m["name"].as_str().unwrap().starts_with("mock")));
+    // Each entry carries the alias as modelId so clients can set_model with it.
+    let model_id = models
         .iter()
-        .any(|m| m["name"].as_str().unwrap().starts_with("mock")));
+        .find(|m| m["name"].as_str().unwrap().starts_with("mock"))
+        .and_then(|m| m["modelId"].as_str())
+        .expect("availableModels entries need modelId");
+    assert_eq!(model_id, "mock");
+    assert!(new["result"]["configOptions"].is_array());
 
     client.request(
         3,
@@ -184,7 +195,12 @@ fn set_model_switches_alias_mid_session() {
     let new = client.await_response(2, &mut updates);
     let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
 
-    client.request(3, "session/set_model", json!({ "sessionId": session_id, "modelId": "second" }));
+    // Use the modelId exactly as session/new advertised it.
+    let advertised = new["result"]["models"]["availableModels"][0]["modelId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.request(3, "session/set_model", json!({ "sessionId": session_id, "modelId": advertised }));
     let res = client.await_response(3, &mut updates);
     assert!(res.get("error").is_none(), "{res}");
 
@@ -283,4 +299,219 @@ fn unknown_method_returns_method_not_found() {
     let res = client.await_response(1, &mut updates);
     assert_eq!(res["error"]["code"], -32601);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancel_kills_running_command_and_next_prompt_works() {
+    // Items 7+8: a cancelled prompt answers stopReason "cancelled", the
+    // running `sleep` is killed, and the cancel flag is cleared so the next
+    // prompt on the same session actually runs.
+    let dir = tmpdir("cancel");
+    let mock = common::MockProvider::start(vec![
+        bash_response("c1", "sleep 30"),
+        text_response("recovered"),
+    ]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    let start = std::time::Instant::now();
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "sleep" } ] }),
+    );
+    // Wait until the bash tool call is in flight, then cancel.
+    loop {
+        let m = client.rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        if m.get("method").and_then(Value::as_str) == Some("session/update")
+            && m["params"]["update"]["sessionUpdate"] == "tool_call"
+        {
+            break;
+        }
+        updates.push(m);
+    }
+    client.request(4, "session/cancel", json!({ "sessionId": session_id }));
+    let res = client.await_response(3, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "cancelled", "{res}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "sleep was not killed");
+
+    // The cancelled tool call still got a result in the context.
+    let session_file = dir.join(".tinyhand/sessions").join(format!("{session_id}.jsonl"));
+    let msgs = common::read_jsonl(&session_file);
+    let tool_msg = msgs.iter().find(|m| m["role"] == "tool").expect("tool result");
+    assert!(
+        tool_msg["content"].as_str().unwrap().contains("[cancelled]"),
+        "{}",
+        tool_msg["content"]
+    );
+
+    // A later prompt on the same session must run (cancel flag cleared).
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "again" } ] }),
+    );
+    let res = client.await_response(5, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    let msgs = common::read_jsonl(&session_file);
+    assert!(msgs.iter().any(|m| m["role"] == "assistant"
+        && m["content"].as_str().unwrap_or("").contains("recovered")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elicitation_cancelled_unblocks_the_prompt() {
+    // Item 11: cancelling while an elicitation is open must not hang; the
+    // model is told the elicitation was cancelled.
+    let dir = tmpdir("elicit-cancel");
+    let mock = common::MockProvider::start(vec![
+        ask_user_response("q1", "Proceed?"),
+        text_response("moving on"),
+    ]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(
+        1,
+        "initialize",
+        json!({ "protocolVersion": 1, "clientCapabilities": { "elicitation": { "form": {} } } }),
+    );
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "ask me" } ] }),
+    );
+    let elicitation = client.await_request("elicitation/create");
+    // Cancel instead of answering.
+    client.request(4, "session/cancel", json!({ "sessionId": session_id }));
+    let res = client.await_response(3, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "cancelled", "{res}");
+    let _ = elicitation;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_prompt_on_same_session_is_rejected() {
+    // Item 12: two prompts on one session must not interleave writes.
+    let dir = tmpdir("busy");
+    let mock = common::MockProvider::start(vec![
+        bash_response("c1", "sleep 2"),
+        text_response("first done"),
+    ]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "slow" } ] }),
+    );
+    // Immediately fire a second prompt on the same session.
+    client.request(
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "racing" } ] }),
+    );
+    let res4 = client.await_response(4, &mut updates);
+    assert!(res4.get("error").is_some(), "second prompt should be rejected: {res4}");
+    let res3 = client.await_response(3, &mut updates);
+    assert_eq!(res3["result"]["stopReason"], "end_turn");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_load_registers_session_and_prompt_works() {
+    // Item 9: session/load must register the session (with the client's cwd)
+    // so a subsequent session/prompt works.
+    let dir = tmpdir("load");
+    let mock = common::MockProvider::start(vec![text_response("continued")]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+
+    // Pre-create a session file on disk.
+    let sessions = dir.join(".tinyhand/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let session_file = sessions.join("preloaded.jsonl");
+    std::fs::write(
+        &session_file,
+        "{\"role\":\"system\",\"content\":\"sys\"}\n{\"role\":\"user\",\"content\":\"earlier\"}\n",
+    )
+    .unwrap();
+
+    let mut updates2 = Vec::new();
+    client.request(
+        2,
+        "session/load",
+        json!({ "sessionId": "preloaded", "cwd": dir.to_string_lossy() }),
+    );
+    let res = client.await_response(2, &mut updates2);
+    assert!(res.get("error").is_none(), "{res}");
+    let kinds: Vec<String> = updates2
+        .iter()
+        .map(|u| u["params"]["update"]["sessionUpdate"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(kinds.contains(&"user_message_chunk".to_string()), "{kinds:?}");
+
+    // Prompting the loaded session must work.
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": "preloaded", "prompt": [ { "type": "text", "text": "continue" } ] }),
+    );
+    let res = client.await_response(3, &mut updates2);
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    let msgs = common::read_jsonl(&session_file);
+    assert!(msgs.iter().any(|m| m["role"] == "user"
+        && m["content"].as_str().unwrap_or("").contains("continue")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_list_uses_cwd_param() {
+    // Item 9: session/list must enumerate the client-provided cwd.
+    let dir = tmpdir("listcwd");
+    let mock = common::MockProvider::start(vec![]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+
+    let other = tmpdir("listcwd-target");
+    let sessions = other.join(".tinyhand/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("elsewhere.jsonl"), "").unwrap();
+
+    let mut updates2 = Vec::new();
+    client.request(2, "session/list", json!({ "cwd": other.to_string_lossy() }));
+    let res = client.await_response(2, &mut updates2);
+    assert!(
+        res["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["sessionId"] == "elsewhere"),
+        "{res}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
 }

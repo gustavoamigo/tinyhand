@@ -111,6 +111,37 @@ fn agent_strips_api_keys_and_sandboxes_bash() {
 
 #[cfg(not(feature = "sandbox"))]
 #[test]
+fn sandbox_request_is_refused_without_the_feature() {
+    // TINYHAND_SANDBOX=1 on a build without the sandbox feature must refuse
+    // to run the command instead of silently running it unsandboxed.
+    let dir = tmpdir("refuse");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let mock = common::MockProvider::start(vec![
+        common::bash_response("c1", "echo leaked > marker.txt"),
+        text_response("done"),
+    ]);
+    let config = write_config(&dir, &mock.config_json());
+
+    let out = Command::new(tinyhand_bin())
+        .args(["--session", work.join("s.jsonl").to_str().unwrap(), "run"])
+        .current_dir(&work)
+        .env("TINYHAND_CONFIG", &config)
+        .env("TINYHAND_SANDBOX", "1")
+        .env_remove("TINYHAND_MODEL")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let msgs = common::read_jsonl(&work.join("s.jsonl"));
+    let tool_msg = msgs.iter().find(|m| m["role"] == "tool").expect("tool message");
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.contains("refusing"), "expected refusal, got: {content}");
+    assert!(!work.join("marker.txt").exists(), "command ran despite refusal");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(feature = "sandbox"))]
+#[test]
 fn exec_without_sandbox_feature_just_runs() {
     let dir = tmpdir("plain");
     let out = Command::new(tinyhand_bin())

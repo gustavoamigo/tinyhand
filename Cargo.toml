@@ -5,3 +5,7 @@ default-members = ["tinyhand"]
 
 [profile.release]
 strip = true
+lto = "fat"
+codegen-units = 1
+opt-level = "z"
+panic = "abort"

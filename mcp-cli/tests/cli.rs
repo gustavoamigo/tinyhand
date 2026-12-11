@@ -121,6 +121,41 @@ fn call_prints_raw_text_and_reads_stdin_json() {
 }
 
 #[test]
+fn call_accepts_slash_form_with_json_argument() {
+    // `<server>/<tool> [json]` must not parse the JSON as the tool name.
+    let env = Env::new("slashjson");
+    let out = env.run(&["call", "demo/add", r#"{"a": 40, "b": 2}"#], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42");
+
+    // And the plain two-argument form still works.
+    let out = env.run(&["call", "demo", "add", r#"{"a": 1, "b": 2}"#], None);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3");
+}
+
+#[test]
+fn invalid_or_non_object_json_arguments_are_errors() {
+    let env = Env::new("badjson");
+    // Invalid JSON as argument: error, not a silent {"value": null}.
+    let out = env.run(&["call", "demo", "add", "not-json"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("invalid JSON"), "{err}");
+    assert!(out.stdout.is_empty());
+
+    // Non-object JSON: also an error (no {"value": ...} wrapping).
+    let out = env.run(&["call", "demo", "add", "[1,2]"], None);
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("JSON object"), "{err}");
+
+    // Same rules for JSON on stdin.
+    let out = env.run(&["call", "demo", "echo"], Some("[3]"));
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("JSON object"));
+}
+
+#[test]
 fn stdio_daemon_socket_is_reused_across_calls() {
     let env = Env::new("daemon");
     // First call spawns the lazy daemon.
@@ -142,6 +177,66 @@ fn stdio_daemon_socket_is_reused_across_calls() {
     // Second call reuses the warm daemon (same result, no respawn).
     let out2 = env.run(&["call", "demo", "add", r#"{"a": 5, "b": 6}"#], None);
     assert_eq!(String::from_utf8_lossy(&out2.stdout).trim(), "11");
+}
+
+#[test]
+fn daemon_socket_is_owner_only() {
+    // Item 16: the socket must be created with owner-only permissions.
+    // Use a unique server name so a *fresh* daemon (and socket) is spawned
+    // by this test rather than reusing a stale one.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("mcpcli-perm-{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("mcp_servers.json");
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{ "mcpServers": {{ "permcheck{nanos}": {{ "command": "python3", "args": ["{}"] }} }} }}"#,
+            mock_server()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(mcp_cli_bin())
+        .args(["call", &format!("permcheck{nanos}"), "add", r#"{"a": 0, "b": 1}"#])
+        .current_dir(&dir)
+        .env("MCP_CONFIG_PATH", &config)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Find the socket created for this run: newest mcp-cli-*.sock.
+        let mut candidates: Vec<_> = std::fs::read_dir("/tmp")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("mcp-cli-") && name.ends_with(".sock")
+            })
+            .filter_map(|e| {
+                let m = e.metadata().ok()?;
+                Some((m.modified().ok()?, e.path()))
+            })
+            .collect();
+        candidates.sort();
+        let (_, path) = candidates.last().expect("a daemon socket should exist");
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "socket {} has mode {:o}, expected 0600",
+            path.display(),
+            mode & 0o777
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -98,6 +98,31 @@ fn model_flag_selects_alias() {
 }
 
 #[test]
+fn turn_survives_more_than_one_hundred_tool_rounds() {
+    // The spec ends a turn only when the model stops emitting tool calls;
+    // there must be no 100-round cap. 103 tool rounds + a final text reply.
+    let dir = std::env::temp_dir().join(format!("th-cli5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut responses: Vec<Value> = (0..103)
+        .map(|i| bash_response(&format!("c{i}"), "echo round"))
+        .collect();
+    responses.push(text_response("finished long task"));
+    let mock = common::MockProvider::start(responses);
+    let config = write_config(&dir, &mock.config_json());
+
+    let out = run_cli(&dir, &config, &["long task"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("finished long task"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn tool_error_exit_code_is_reported_to_model() {
     let dir = std::env::temp_dir().join(format!("th-cli4-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

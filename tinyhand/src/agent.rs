@@ -13,8 +13,6 @@ use serde_json::{json, Value};
 
 use crate::config::{Config, ResolvedModel, Wire};
 
-/// Hard cap on tool-call rounds per turn ( runaway guard ).
-pub const MAX_TOOL_ROUNDS: usize = 100;
 /// Tool output is truncated to this many characters before it re-enters context.
 pub const MAX_TOOL_OUTPUT_CHARS: usize = 64_000;
 
@@ -376,16 +374,61 @@ pub struct ChildPid(pub u32);
 fn format_bash_result(r: &BashResult) -> String {
     let mut out = r.output.clone();
     if out.len() > MAX_TOOL_OUTPUT_CHARS {
+        // Cut on a char boundary so multi-byte UTF-8 at the cut cannot panic.
+        let mut cut = MAX_TOOL_OUTPUT_CHARS;
+        while cut > 0 && !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
         out = format!(
             "{}\n... [truncated {} chars]",
-            &out[..MAX_TOOL_OUTPUT_CHARS],
-            r.output.len() - MAX_TOOL_OUTPUT_CHARS
+            &out[..cut],
+            r.output.len() - cut
         );
     }
     match r.code {
         Some(0) => out,
         Some(c) => format!("[exit code {c}]\n{out}"),
         None => format!("[terminated by signal]\n{out}"),
+    }
+}
+
+/// Grace period after the shell exits to let the output pipe drain.
+/// A background process holding the pipe open (e.g. `cmd &`) must not
+/// make us wait for EOF forever.
+const PIPE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Create one pipe shared by the child's stdout and stderr so combined
+/// output keeps its real interleaving. Returns the parent's read end and
+/// a `Stdio` for the child's write end.
+#[cfg(unix)]
+fn make_merged_pipe() -> std::io::Result<(std::fs::File, Stdio, Stdio)> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn dup(fd: i32) -> i32;
+    }
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    let mut fds = [0i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let write_dup = unsafe { dup(fds[1]) };
+    if write_dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    unsafe {
+        // CLOEXEC in the parent so later spawns don't inherit the ends;
+        // std clears it on the dup the child receives via Stdio::from.
+        for fd in fds {
+            fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
+        fcntl(write_dup, F_SETFD, FD_CLOEXEC);
+        let read_file = std::fs::File::from_raw_fd(fds[0]);
+        let stdout_stdio = Stdio::from(OwnedFd::from_raw_fd(write_dup));
+        let stderr_stdio = Stdio::from(OwnedFd::from_raw_fd(fds[1]));
+        Ok((read_file, stdout_stdio, stderr_stdio))
     }
 }
 
@@ -407,10 +450,19 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
         c.arg("-c").arg(command);
         c
     };
+    // One pipe for stdout+stderr on unix so output interleaves as it happened.
+    #[cfg(unix)]
+    let (merged_reader, stdout_stdio, stderr_stdio) = {
+        let (read_file, out, err) = make_merged_pipe()?;
+        (Some(read_file), out, err)
+    };
+    #[cfg(not(unix))]
+    let (merged_reader, stdout_stdio, stderr_stdio) = (None, Stdio::piped(), Stdio::piped());
+
     cmd.current_dir(cwd)
        .stdin(Stdio::null())
-       .stdout(Stdio::piped())
-       .stderr(Stdio::piped());
+       .stdout(stdout_stdio)
+       .stderr(stderr_stdio);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -418,23 +470,58 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
     }
 
     let mut child = cmd.spawn()?;
+    // Drop the Command so the parent's copies of the pipe write ends close;
+    // otherwise EOF never arrives and every command pays the full grace.
+    drop(cmd);
     let pid = child.id();
     *opts.child_slot.lock().unwrap() = Some(ChildPid(pid));
 
-    let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    let (tx2, rx2) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        let _ = tx.send(buf);
-    });
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        let _ = tx2.send(buf);
-    });
+    // Reader threads append into a shared buffer; a completion counter lets
+    // us stop waiting after PIPE_GRACE even if a background process still
+    // holds the pipe open (it keeps running; we just return what we have).
+    let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let done = Arc::new((Mutex::new(0u32), std::sync::Condvar::new()));
+    let readers_expected = if merged_reader.is_some() { 1 } else { 2 };
+
+    #[cfg(unix)]
+    {
+        let mut reader = merged_reader.unwrap();
+        let buf2 = buf.clone();
+        let done2 = done.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf2.lock().unwrap().extend_from_slice(&chunk[..n]),
+                }
+            }
+            let (lock, cv) = &*done2;
+            *lock.lock().unwrap() += 1;
+            cv.notify_one();
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        for mut pipe in [stdout, stderr].into_iter() {
+            let buf2 = buf.clone();
+            let done2 = done.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf2.lock().unwrap().extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let (lock, cv) = &*done2;
+                *lock.lock().unwrap() += 1;
+                cv.notify_one();
+            });
+        }
+    }
 
     // Poll for exit so cancellation can terminate the child's process group.
     let status = loop {
@@ -452,8 +539,21 @@ pub fn exec_bash(cwd: &Path, command: &str, opts: BashOptions) -> std::io::Resul
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
-    let mut out = rx.recv().unwrap_or_default();
-    out.extend_from_slice(&rx2.recv().unwrap_or_default());
+
+    // Give the pipe a short grace period to drain, then return whatever was
+    // read (a background process may hold the write end open forever).
+    {
+        let (lock, cv) = &*done;
+        let start = std::time::Instant::now();
+        let mut guard = lock.lock().unwrap();
+        while *guard < readers_expected && start.elapsed() < PIPE_GRACE {
+            guard = cv
+                .wait_timeout_while(guard, std::time::Duration::from_millis(25), |c| *c < readers_expected)
+                .unwrap()
+                .0;
+        }
+    }
+    let out = buf.lock().unwrap().clone();
     *opts.child_slot.lock().unwrap() = None;
     Ok(BashResult {
         output: String::from_utf8_lossy(&out).into_owned(),
@@ -519,6 +619,12 @@ impl Agent {
         self.cancel.clone()
     }
 
+    /// Share the agent's internal cancel flag with the frontend/session so
+    /// an external cancel also interrupts a running bash command promptly.
+    pub fn set_cancel(&mut self, flag: Arc<AtomicBool>) {
+        self.cancel = flag;
+    }
+
     #[allow(dead_code)]
     pub fn child_slot(&self) -> Arc<Mutex<Option<ChildPid>>> {
         self.child_slot.clone()
@@ -580,7 +686,9 @@ impl Agent {
 
     /// Run one turn: optional user prompt, then loop until the model stops
     /// emitting tool calls. Appends every message to `session_path`.
-    pub fn run(&mut self, prompt: Option<&str>, fe: &mut dyn Frontend) -> Result<(), String> {
+    /// Returns `Ok(true)` when the turn completed, `Ok(false)` when it was
+    /// cancelled mid-turn.
+    pub fn run(&mut self, prompt: Option<&str>, fe: &mut dyn Frontend) -> Result<bool, String> {
         let mut messages = load_context(&self.session_path);
         if messages.iter().all(|m| m.role != "system") {
             let sys = Message::system(system_prompt(&self.cwd, &self.session_path, self.include_ask_user));
@@ -593,9 +701,9 @@ impl Agent {
             messages.push(msg);
         }
 
-        for _round in 0..MAX_TOOL_ROUNDS {
+        loop {
             if fe.is_cancelled() || self.cancel.load(Ordering::Relaxed) {
-                return Ok(());
+                return Ok(false);
             }
             let outputs = self.request_turn(&messages)?;
 
@@ -618,7 +726,7 @@ impl Agent {
                 if let Some(t) = text {
                     append_message(&self.session_path, &Message::assistant(Some(t), None)).map_err(|e| e.to_string())?;
                 }
-                return Ok(());
+                return Ok(true);
             }
             append_message(
                 &self.session_path,
@@ -627,9 +735,17 @@ impl Agent {
             .map_err(|e| e.to_string())?;
             messages.push(Message::assistant(text, Some(calls.clone())));
 
+            // Every appended tool call must get a tool result, even when the
+            // turn is cancelled mid-way: OpenAI/Anthropic-style APIs reject
+            // assistant messages whose tool_calls lack results.
+            let mut cancelled = false;
             for call in &calls {
-                if fe.is_cancelled() || self.cancel.load(Ordering::Relaxed) {
-                    return Ok(());
+                if cancelled || fe.is_cancelled() || self.cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    let msg = Message::tool(call.id.clone(), "[cancelled]");
+                    append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
+                    messages.push(msg);
+                    continue;
                 }
                 fe.on_tool_call(call);
                 let result_text = self.execute_tool(call, fe);
@@ -638,8 +754,10 @@ impl Agent {
                 append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
                 messages.push(msg);
             }
+            if cancelled {
+                return Ok(false);
+            }
         }
-        Err(format!("exceeded {MAX_TOOL_ROUNDS} tool rounds"))
     }
 
     fn execute_tool(&self, call: &ToolCall, fe: &mut dyn Frontend) -> String {
@@ -650,8 +768,20 @@ impl Agent {
                 if command.is_empty() {
                     return "[exit code 1]\nbash: empty command".into();
                 }
-                let sandboxed = cfg!(feature = "sandbox")
-                    && std::env::var("TINYHAND_SANDBOX").map(|v| v == "1").unwrap_or(false);
+                let sandbox_requested =
+                    std::env::var("TINYHAND_SANDBOX").map(|v| v == "1").unwrap_or(false);
+                #[cfg(not(feature = "sandbox"))]
+                if sandbox_requested {
+                    return "[exit code 126]\nTINYHAND_SANDBOX=1 is set but this tinyhand \
+                            binary was built without the 'sandbox' feature; refusing to run \
+                            the command unsandboxed. Rebuild with --features sandbox or unset \
+                            TINYHAND_SANDBOX."
+                        .into();
+                }
+                #[cfg(feature = "sandbox")]
+                let sandboxed = sandbox_requested;
+                #[cfg(not(feature = "sandbox"))]
+                let sandboxed = false;
                 let opts = BashOptions {
                     sandbox: sandboxed,
                     strip_env: &self.config.api_key_envs(),
@@ -806,6 +936,164 @@ mod tests {
         let formatted = format_bash_result(&r);
         assert!(formatted.contains("truncated"));
         assert!(formatted.len() < MAX_TOOL_OUTPUT_CHARS + 200);
+    }
+
+    /// Minimal in-process OpenAI-compatible mock for loop-level tests.
+    fn mock_provider_url(responses: Vec<Value>) -> String {
+        use std::io::{BufRead as _, Read, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let response = responses
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "choices": [ { "message": { "role": "assistant", "content": "done" } } ] }));
+                let body = serde_json::to_vec(&response).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        url
+    }
+
+    fn two_bash_calls_response(id1: &str, id2: &str) -> Value {
+        json!({
+            "choices": [ { "message": {
+                "role": "assistant", "content": null,
+                "tool_calls": [
+                    { "id": id1, "type": "function",
+                      "function": { "name": "bash", "arguments": json!({ "command": "echo first" }).to_string() } },
+                    { "id": id2, "type": "function",
+                      "function": { "name": "bash", "arguments": json!({ "command": "echo second" }).to_string() } }
+                ]
+            } } ]
+        })
+    }
+
+    #[test]
+    fn format_bash_result_cuts_on_char_boundary() {
+        // 63,999 ASCII bytes then a 2-byte char: cutting at 64,000 bytes
+        // would split the char and panic on a naive slice.
+        let mut output = "a".repeat(MAX_TOOL_OUTPUT_CHARS - 1);
+        output.push('é');
+        output.push_str(&"b".repeat(1000));
+        let r = BashResult { output, code: Some(0) };
+        let formatted = format_bash_result(&r);
+        assert!(formatted.contains("truncated"));
+        // The kept prefix must be valid UTF-8 ending before the é.
+        let kept = formatted.split("\n... [truncated").next().unwrap();
+        assert!(kept.ends_with(&"a".repeat(MAX_TOOL_OUTPUT_CHARS - 1)));
+        assert!(!kept.contains('é'));
+    }
+
+    #[test]
+    fn exec_bash_merges_stdout_and_stderr_in_order() {
+        let cancel = AtomicBool::new(false);
+        let slot = Mutex::new(None);
+        let r = exec_bash(
+            &std::env::temp_dir(),
+            "echo out1; echo err1 >&2; echo out2",
+            BashOptions { sandbox: false, strip_env: &[], cancel: &cancel, child_slot: &slot },
+        )
+        .unwrap();
+        // One shared pipe => the interleaving is preserved exactly.
+        assert_eq!(r.output.replace("\r\n", "\n"), "out1\nerr1\nout2\n");
+    }
+
+    #[test]
+    fn exec_bash_returns_when_background_process_holds_the_pipe() {
+        let cancel = AtomicBool::new(false);
+        let slot = Mutex::new(None);
+        let start = std::time::Instant::now();
+        let r = exec_bash(
+            &std::env::temp_dir(),
+            "sleep 30 & echo $! > /tmp/th-bg-pid; echo started",
+            BashOptions { sandbox: false, strip_env: &[], cancel: &cancel, child_slot: &slot },
+        )
+        .unwrap();
+        let elapsed = start.elapsed();
+        // Without the grace-period fix this blocks until `sleep 30` exits.
+        assert!(elapsed < std::time::Duration::from_secs(5), "exec_bash hung: {elapsed:?}");
+        assert!(r.output.contains("started"), "{}", r.output);
+        assert_eq!(r.code, Some(0));
+        // Clean up the background process we deliberately left running.
+        if let Ok(pid) = std::fs::read_to_string("/tmp/th-bg-pid") {
+            if let Ok(pid) = pid.trim().parse::<u32>() {
+                kill_pid(pid);
+            }
+        }
+        let _ = std::fs::remove_file("/tmp/th-bg-pid");
+    }
+
+    #[test]
+    fn cancelled_tool_calls_all_get_results() {
+        // One response with two bash tool calls; the frontend cancels after
+        // the first tool result. The second call must still get a tool
+        // result ("[cancelled]") so the context stays API-valid.
+        let dir = std::env::temp_dir().join(format!("th-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = mock_provider_url(vec![
+            two_bash_calls_response("c1", "c2"),
+            json!({ "choices": [ { "message": { "role": "assistant", "content": "never" } } ] }),
+        ]);
+        let model = ResolvedModel {
+            alias: "m".into(),
+            model_id: "mock".into(),
+            wire: Wire::Openai,
+            url,
+            api_key: None,
+        };
+        let session = dir.join("ctx.jsonl");
+        let mut agent = Agent::new(Config::default(), model, session.clone(), dir.clone());
+        let mut fe = CancelAfterFirstTool { done: 0 };
+        let completed = agent.run(Some("go"), &mut fe).unwrap();
+        assert!(!completed, "run should report cancellation");
+        let msgs = load_context(&session);
+        let tool_msgs: Vec<&Message> = msgs.iter().filter(|m| m.role == "tool").collect();
+        assert_eq!(tool_msgs.len(), 2, "both tool calls need results: {msgs:?}");
+        assert_eq!(tool_msgs[0].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(tool_msgs[1].tool_call_id.as_deref(), Some("c2"));
+        assert_eq!(tool_msgs[1].content.as_deref(), Some("[cancelled]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CancelAfterFirstTool {
+        done: usize,
+    }
+
+    impl Frontend for CancelAfterFirstTool {
+        fn on_text(&mut self, _text: &str) {}
+        fn on_tool_call(&mut self, _call: &ToolCall) {}
+        fn on_tool_result(&mut self, _call: &ToolCall, _output: &str) {
+            self.done += 1;
+        }
+        fn is_cancelled(&self) -> bool {
+            self.done >= 1
+        }
     }
 
     #[test]
