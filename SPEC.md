@@ -29,7 +29,7 @@ blocking I/O, and zero framework bloat.
   sees is written in the Rust code (§5).
 * **Small binary:** the release profile is size-optimized (`opt-level = "z"`,
   fat LTO, `strip`, `panic = "abort"`); ~2.7 MB on x86_64 Linux, and fully
-  static with the musl target (§2).
+  static with the Alpine container build (§2).
 
 ## 2. Repository & Workspace Layout
 
@@ -85,16 +85,21 @@ cargo build --release -p mcp-cli           # the companion MCP CLI
 ```
 
 Binaries land in `target/release/`. The default gnu build is ~2.7 MB on
-x86_64 Linux and dynamically linked. A fully static binary needs the musl
-target; the TLS stack (`aws-lc-sys`, pulled in by `ureq`'s `rustls` feature)
-builds C code, so a musl C compiler must be installed (`musl-gcc` on
-Fedora, `musl-tools` on Debian/Ubuntu):
+x86_64 Linux and dynamically linked. The verified route to a fully static
+binary is an Alpine container build (the benchmark rig builds its static
+binary this way; `docker` works the same):
 
 ```bash
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl
-# -> target/x86_64-unknown-linux-musl/release/tinyhand, statically linked
+podman run --rm -v "$PWD":/src:Z -v "$HOME/.cargo/registry":/usr/local/cargo/registry:Z -w /src \
+  -e CARGO_TARGET_DIR=/src/target/alpine docker.io/library/rust:alpine \
+  sh -c "apk add -q musl-dev gcc make cmake perl && cargo build --release"
+# -> target/alpine/release/tinyhand, static-pie, about 2.8 MB
 ```
+
+A host musl build (`rustup target add x86_64-unknown-linux-musl` plus a
+musl C compiler for the TLS stack's C code) is an untested alternative;
+it failed on this host on glibc's `__isoc23_sscanf`/`__isoc23_strtol`
+symbols.
 
 ## 3. Command Line & REPL (`main.rs`)
 
@@ -727,7 +732,7 @@ several things the code does not do. The code is described above; each gap:
     first.
 13. **A static binary (§2).** The brief called the ~2–3 MB release binary
     static. The default gnu build is ~2.7 MB and dynamically linked; a
-    fully static binary needs the musl target and a musl C compiler (§2).
+    fully static binary is built in an Alpine container (§2).
 14. **`TINYHAND_SHELL` as a wrapper command (§3.2).** The brief described
     it as an override for the shell *command* (e.g. an external `nono` or
     `bwrap` wrapper). The code uses it as the shell *binary*:

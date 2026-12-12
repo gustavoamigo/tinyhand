@@ -26,14 +26,18 @@ cargo build --release -p mcp-cli           # the companion MCP CLI
 Binaries land in `target/release/` (~2.7 MB on x86_64 Linux; the release
 profile is size-optimized: `opt-level = "z"`, fat LTO, stripped).
 
-A fully static binary needs the musl target; the TLS stack builds C code,
-so a musl C compiler must be installed (`musl-gcc` on Fedora,
-`musl-tools` on Debian/Ubuntu):
+A fully static binary is built in an Alpine container — the verified route
+(`docker` works the same way):
 
 ```bash
-rustup target add x86_64-unknown-linux-musl
-cargo build --release --target x86_64-unknown-linux-musl
+podman run --rm -v "$PWD":/src:Z -v "$HOME/.cargo/registry":/usr/local/cargo/registry:Z -w /src \
+  -e CARGO_TARGET_DIR=/src/target/alpine docker.io/library/rust:alpine \
+  sh -c "apk add -q musl-dev gcc make cmake perl && cargo build --release"
+# -> target/alpine/release/tinyhand, static-pie, about 2.8 MB
 ```
+
+The host musl route (`rustup target add x86_64-unknown-linux-musl` plus a
+musl C compiler) is an untested alternative.
 
 Tests: `cargo test`, `cargo test --features sandbox`, `cargo test -p mcp-cli`.
 The e2e tests in `tinyhand/tests/e2e_local.rs` need the local model server
