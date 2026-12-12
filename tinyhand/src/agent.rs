@@ -265,6 +265,31 @@ fn git_root(cwd: &Path) -> Option<PathBuf> {
 const INSTRUCTIONS_MAX_CHARS: usize = 40_000;
 /// Per directory, the first of these that exists as a file is read.
 const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+/// The environment line about mcp-cli, byte for byte the line the template
+/// carried before it became conditional; sent only when mcp-cli would find
+/// a config, with its newline.
+const MCP_LINE: &str = "mcp: run `mcp-cli` to list MCP servers and tools; `mcp-cli info|grep|call`\n";
+
+/// Whether mcp-cli would find a config, by its own search order
+/// (mcp-cli/src/main.rs `config_path`): `$MCP_CONFIG_PATH` set and
+/// non-empty; else `mcp_servers.json` in the session's cwd — the directory
+/// the model's commands run in; else `~/.config/mcp/mcp_servers.json`.
+fn mcp_config_found(cwd: &Path) -> bool {
+    if let Ok(p) = std::env::var("MCP_CONFIG_PATH") {
+        if !p.is_empty() {
+            return true;
+        }
+    }
+    if cwd.join("mcp_servers.json").is_file() {
+        return true;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if Path::new(&home).join(".config/mcp/mcp_servers.json").is_file() {
+            return true;
+        }
+    }
+    false
+}
 
 /// `$HOME` when it is set and non-empty: the folder of the default config
 /// (`~/.config/tinyhand`), and with it the person's own AGENTS.md, lives
@@ -382,8 +407,9 @@ fn substitute_once(template: &str, values: &[(&str, &str)]) -> String {
 /// `template_override` (the config's `environment_file`) replaces the
 /// built-in template; the same placeholders are substituted in a single
 /// pass, so a template without other placeholders gives its text verbatim
-/// with the task in place of `{task}`, and a template without
-/// `{instructions}` gets no instructions even when the files exist.
+/// with the task in place of `{task}`, a template without `{instructions}`
+/// gets no instructions even when the files exist, and a template without
+/// `{mcp}` never gets the mcp-cli line.
 pub fn environment_block(cwd: &Path, session_path: &Path, task: &str, template_override: Option<&str>) -> String {
     let template = template_override.unwrap_or(ENVIRONMENT_TEMPLATE);
     let git = match git_root(cwd) {
@@ -395,16 +421,22 @@ pub fn environment_block(cwd: &Path, session_path: &Path, task: &str, template_o
     } else {
         String::new()
     };
+    let mcp = if template.contains("{mcp}") && mcp_config_found(cwd) {
+        MCP_LINE
+    } else {
+        ""
+    };
     let os = os_description();
     let date = civil_date(SystemTime::now());
     let cwd_s = cwd.display().to_string();
     let session_s = session_path.display().to_string();
-    let values: [(&str, &str); 7] = [
+    let values: [(&str, &str); 8] = [
         ("cwd", &cwd_s),
         ("os", &os),
         ("date", &date),
         ("git", &git),
         ("transcript", &session_s),
+        ("mcp", mcp),
         ("instructions", &instructions),
         ("task", task),
     ];
@@ -2095,44 +2127,66 @@ mod tests {
 
     #[test]
     fn environment_block_follows_the_reviewed_layout() {
-        let dir = std::env::temp_dir().join(format!("th-env-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let block = environment_block(&dir, &dir.join("s.jsonl"), "do the task", None);
-        assert!(block.starts_with("<context>\n<environment>\ncwd: "), "{block}");
-        assert!(block.contains("os: "), "{block}");
-        assert!(block.contains("shell: bash (commands run in bash -c)\n"), "{block}");
-        assert!(block.contains("date: "), "{block}");
-        assert!(block.contains("transcript: "), "{block}");
-        assert!(block.contains("skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md\n"), "{block}");
-        assert!(block.contains("mcp: run `mcp-cli` to list MCP servers and tools; `mcp-cli info|grep|call`\n"), "{block}");
-        assert!(block.ends_with("</context>\n\ndo the task\n"), "{block}");
-        // Not a git repository: no git line.
-        assert!(!block.contains("git repository:"), "{block}");
-        let _ = std::fs::remove_dir_all(&dir);
+        // The mcp-cli line is conditional, so the env is controlled: with a
+        // config found, the full layout — line included — must hold.
+        let mcp_file = std::env::temp_dir().join(format!("th-envmcp-{}", std::process::id()));
+        std::fs::write(&mcp_file, "{}").unwrap();
+        with_clean_env(Some(&mcp_file), |_| {
+            let dir = std::env::temp_dir().join(format!("th-env-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "do the task", None);
+            assert!(block.starts_with("<context>\n<environment>\ncwd: "), "{block}");
+            assert!(block.contains("os: "), "{block}");
+            assert!(block.contains("shell: bash (commands run in bash -c)\n"), "{block}");
+            assert!(block.contains("date: "), "{block}");
+            assert!(block.contains("transcript: "), "{block}");
+            assert!(block.contains(&format!("{SKILLS_LINE}\n")), "{block}");
+            assert!(block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")), "{block}");
+            assert!(block.ends_with("</context>\n\ndo the task\n"), "{block}");
+            // Not a git repository: no git line.
+            assert!(!block.contains("git repository:"), "{block}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+        let _ = std::fs::remove_dir_all(&mcp_file);
     }
 
-    /// Tests that read `$HOME` hold this lock, so they never see each
-    /// other's `$HOME` (and the real one is never read).
-    static HOME_LOCK: Mutex<()> = Mutex::new(());
+    /// Tests that read or set `$HOME` / `$MCP_CONFIG_PATH` hold this lock,
+    /// so they never see each other's values (and the real ones are never
+    /// read).
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    /// Run `f` with `$HOME` pointed at an empty temporary directory, so
-    /// the real one is never read; the previous value is restored after.
-    fn with_empty_home<R>(f: impl FnOnce() -> R) -> R {
-        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("th-envhome-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let old = std::env::var_os("HOME");
-        std::env::set_var("HOME", &dir);
-        let out = f();
-        match old {
+    /// Run `f` with `$HOME` pointed at a fresh empty temporary directory
+    /// (passed to `f`) and `$MCP_CONFIG_PATH` cleared — or set to
+    /// `mcp_config` — so the real values and another test's are never read;
+    /// both are restored afterwards.
+    fn with_clean_env<R>(mcp_config: Option<&Path>, f: impl FnOnce(&Path) -> R) -> R {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = std::env::temp_dir().join(format!("th-envhome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let old_home = std::env::var_os("HOME");
+        let old_mcp = std::env::var_os("MCP_CONFIG_PATH");
+        std::env::set_var("HOME", &home);
+        match mcp_config {
+            Some(p) => std::env::set_var("MCP_CONFIG_PATH", p),
+            None => std::env::remove_var("MCP_CONFIG_PATH"),
+        }
+        let out = f(&home);
+        match old_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        match old_mcp {
+            Some(v) => std::env::set_var("MCP_CONFIG_PATH", v),
+            None => std::env::remove_var("MCP_CONFIG_PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
         out
     }
+
+    /// The skills line of the environment block, for adjacency checks.
+    const SKILLS_LINE: &str = "skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md";
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("th-instr-{tag}-{}", std::process::id()));
@@ -2244,7 +2298,7 @@ mod tests {
 
     #[test]
     fn placeholders_inside_instruction_files_stay_literal() {
-        with_empty_home(|| {
+        with_clean_env(None, |_| {
             let repo = temp_dir("literal");
             std::fs::create_dir(repo.join(".git")).unwrap();
             std::fs::write(repo.join("AGENTS.md"), "keep {task} and {cwd} literal").unwrap();
@@ -2258,30 +2312,34 @@ mod tests {
     }
 
     #[test]
-    fn environment_file_without_the_placeholder_gets_no_instructions() {
-        // Even with instruction files on disk, a template without
-        // {instructions} (the benchmark rig's) is unchanged.
+    fn environment_file_without_the_placeholders_gets_no_instructions_or_mcp_line() {
+        // Even with instruction files and an mcp config on disk, a template
+        // without {instructions} (the benchmark rig's) and without {mcp} is
+        // unchanged.
         let repo = temp_dir("noholder");
         std::fs::create_dir(repo.join(".git")).unwrap();
         std::fs::write(repo.join("AGENTS.md"), "project rules").unwrap();
+        std::fs::write(repo.join("mcp_servers.json"), "{}").unwrap();
         let template = "<environment>\ncwd: /app\n</environment>\n\n{task}\n";
         let block = environment_block(&repo, &repo.join("s.jsonl"), "do the task", Some(template));
         assert_eq!(block, "<environment>\ncwd: /app\n</environment>\n\ndo the task\n");
         assert!(!block.contains("project rules"), "{block}");
+        assert!(!block.contains("mcp:"), "{block}");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn no_instruction_files_gives_the_first_message_unchanged() {
-        with_empty_home(|| {
+        with_clean_env(None, |_| {
             let dir = temp_dir("unchanged");
             let session = dir.join("s.jsonl");
             let block = environment_block(&dir, &session, "do the task", None);
+            // No mcp config either: the line is out, skills line directly
+            // followed by </environment>.
             let expected = format!(
                 "<context>\n<environment>\ncwd: {}\nos: {}\nshell: bash (commands run in bash -c)\n\
                  date: {}\ntranscript: {}\n\
                  skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md\n\
-                 mcp: run `mcp-cli` to list MCP servers and tools; `mcp-cli info|grep|call`\n\
                  </environment>\n</context>\n\ndo the task\n",
                 dir.display(),
                 os_description(),
@@ -2289,6 +2347,86 @@ mod tests {
                 session.display()
             );
             assert_eq!(block, expected);
+            assert!(!block.contains("mcp:"), "{block}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn no_mcp_config_leaves_the_line_out() {
+        with_clean_env(None, |_| {
+            let dir = temp_dir("mcp-none");
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            assert!(!block.contains("mcp:"), "{block}");
+            assert!(
+                block.contains(&format!("{SKILLS_LINE}\n</environment>")),
+                "skills must be directly followed by </environment>: {block}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn mcp_config_in_the_session_cwd_puts_the_line_in() {
+        with_clean_env(None, |_| {
+            let dir = temp_dir("mcp-cwd");
+            std::fs::write(dir.join("mcp_servers.json"), "{}").unwrap();
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            assert!(
+                block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
+                "{block}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn mcp_config_in_the_home_folder_puts_the_line_in() {
+        with_clean_env(None, |home| {
+            let cfg = home.join(".config/mcp");
+            std::fs::create_dir_all(&cfg).unwrap();
+            std::fs::write(cfg.join("mcp_servers.json"), "{}").unwrap();
+            // The session cwd holds no mcp_servers.json.
+            let dir = temp_dir("mcp-home");
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            assert!(
+                block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
+                "{block}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn mcp_config_path_env_puts_the_line_in() {
+        // mcp-cli's config_path takes $MCP_CONFIG_PATH when set and
+        // non-empty, without checking that the file exists.
+        let file = std::env::temp_dir().join(format!("th-mcp-env-{}", std::process::id()));
+        std::fs::write(&file, "{}").unwrap();
+        with_clean_env(Some(&file), |_| {
+            let dir = temp_dir("mcp-env");
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            assert!(
+                block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
+                "{block}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+        let _ = std::fs::remove_dir_all(&file);
+        // An empty value does not count, and neither does a path to nothing.
+        with_clean_env(Some(Path::new("")), |_| {
+            let dir = temp_dir("mcp-empty");
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            assert!(!block.contains("mcp:"), "{block}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+        with_clean_env(Some(Path::new("/nonexistent/mcp_servers.json")), |_| {
+            let dir = temp_dir("mcp-missing");
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            assert!(
+                block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
+                "set and non-empty counts even when the file is missing: {block}"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

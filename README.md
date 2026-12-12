@@ -78,13 +78,15 @@ relative to the config file that replaces `prompts/system.md` at run
 time), and `environment_file` (a path relative to the config file that
 replaces the built-in `prompts/environment.md` template at run time;
 the same placeholders — `{cwd}` `{os}` `{date}` `{git}` `{transcript}`
-`{instructions}` `{task}` — are substituted in a single pass, so a
-template without other placeholders gives its text verbatim with the
+`{mcp}` `{instructions}` `{task}` — are substituted in a single pass, so
+a template without other placeholders gives its text verbatim with the
 task in place of `{task}`, and text that came from a file or from the
 task is never scanned for placeholders again. `{instructions}` expands
 to the instructions files below — each block ending in a newline — or
 to nothing when there are none, so a template without `{instructions}`
-gets no instructions even when the files exist).
+gets no instructions even when the files exist. `{mcp}` expands to the
+mcp-cli line or to nothing, depending on whether mcp-cli would find a
+config (see below), so a template without `{mcp}` never gets the line).
 
 ### Environment overrides
 
@@ -109,8 +111,9 @@ tinyhand --acp                             # ACP v1 agent over stdio
 Each session is an append-only JSONL file
 (`.tinyhand/sessions/<id>.jsonl` by default). The system prompt is the
 measured bare-accurate text and carries nothing else; the environment
-(cwd, os, shell, date, git repository, transcript path, skills, mcp-cli)
-goes in the first user message, followed by the task.
+(cwd, os, shell, date, git repository, transcript path, skills, and —
+only when mcp-cli would find a config — the mcp-cli line) goes in the
+first user message, followed by the task.
 
 The first user message also carries the instructions files, the way
 Freehand does it: `~/.config/tinyhand/AGENTS.md` (the person's own, in
@@ -207,7 +210,8 @@ mcp-cli call <server> <tool> [json]  # invoke; raw text on stdout
 
 Servers come from `$MCP_CONFIG_PATH`, `./mcp_servers.json`, or
 `~/.config/mcp/mcp_servers.json` (stdio `command` entries and Streamable
-HTTP `url` entries). stdio servers are amortized behind a lazy per-server
+HTTP `url` entries) — the same search the first message's mcp-cli line
+follows, so the line is left out when no config is found. stdio servers are amortized behind a lazy per-server
 daemon on `/tmp/mcp-cli-<hash>.sock` with a 60-second idle timeout.
 A self-discovery skill lives at `.agents/skills/mcp-cli/SKILL.md`.
 

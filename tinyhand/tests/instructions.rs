@@ -1,6 +1,8 @@
-//! AGENTS.md / CLAUDE.md reading in the first user message, for the CLI
-//! and for ACP sessions (session/new with its cwd). Every test points
-//! `$HOME` at a temporary directory, so the real one is never read.
+//! First-user-message extras for the CLI and for ACP sessions
+//! (session/new with its cwd): the AGENTS.md / CLAUDE.md reading and the
+//! conditional mcp-cli line. Every test points `$HOME` at a temporary
+//! directory and clears `$MCP_CONFIG_PATH` unless it sets it, so the real
+//! ones are never read.
 
 mod common;
 
@@ -37,6 +39,7 @@ fn run_cli(cwd: &Path, config: &Path, home: &Path, args: &[&str]) -> std::proces
         .env("TINYHAND_CONFIG", config)
         .env("HOME", home)
         .env_remove("TINYHAND_MODEL")
+        .env_remove("MCP_CONFIG_PATH")
         .output()
         .unwrap()
 }
@@ -125,6 +128,76 @@ fn cli_first_message_without_instruction_files_is_unchanged() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The mcp-cli line, byte for byte as the template carried it.
+const MCP_LINE: &str = "mcp: run `mcp-cli` to list MCP servers and tools; `mcp-cli info|grep|call`\n";
+const SKILLS_LINE: &str = "skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md";
+
+#[test]
+fn cli_first_message_without_an_mcp_config_has_no_mcp_line() {
+    let dir = tmpdir("cli-mcp-none");
+    let home = empty_home("cli-mcp-none-home");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let config = write_config(&dir, &mock.config_json());
+    // No mcp_servers.json in the session cwd, none under $HOME, and
+    // $MCP_CONFIG_PATH cleared by run_cli.
+    let out = run_cli(&dir, &config, &home, &["hello"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let first = first_user_message(&mock);
+    assert!(!first.contains("mcp:"), "{first}");
+    assert!(first.contains(&format!("{SKILLS_LINE}\n</environment>")), "{first}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_first_message_carries_the_mcp_line_when_the_session_cwd_has_a_config() {
+    let dir = tmpdir("cli-mcp-cwd");
+    let home = empty_home("cli-mcp-cwd-home");
+    std::fs::write(dir.join("mcp_servers.json"), "{}").unwrap();
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let config = write_config(&dir, &mock.config_json());
+    let out = run_cli(&dir, &config, &home, &["hello"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let first = first_user_message(&mock);
+    assert!(
+        first.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
+        "{first}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn acp_first_message_carries_the_mcp_line_for_its_session_cwd() {
+    let dir = tmpdir("acp-mcp");
+    let home = empty_home("acp-mcp-home");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("mcp_servers.json"), "{}").unwrap();
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config, &home);
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1);
+    client.request(2, "session/new", json!({ "cwd": repo.to_string_lossy() }));
+    let new = client.await_response(2);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "hi" } ] }),
+    );
+    let res = client.await_response(3);
+    assert!(res.get("error").is_none(), "{res}");
+    let first = first_user_message(&mock);
+    assert!(
+        first.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
+        "{first}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 // ---------------------------------------------------------------------------
 // ACP: session/new with its cwd gets the same first message.
 // ---------------------------------------------------------------------------
@@ -142,6 +215,7 @@ impl AcpClient {
             .env("TINYHAND_CONFIG", config)
             .env("HOME", home)
             .env_remove("TINYHAND_MODEL")
+            .env_remove("MCP_CONFIG_PATH")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

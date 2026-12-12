@@ -73,9 +73,10 @@ pub struct Config {
     #[serde(default)]
     pub system_prompt_file: Option<String>,
     /// Replaces prompts/environment.md at run time; relative to this config
-    /// file, same placeholders ({cwd} {os} {date} {git} {transcript}
+    /// file, same placeholders ({cwd} {os} {date} {git} {transcript} {mcp}
     /// {instructions} {task}); a template without {instructions} gets no
-    /// instructions even when the files exist.
+    /// instructions even when the files exist, and one without {mcp} never
+    /// gets the mcp-cli line.
     #[serde(default)]
     pub environment_file: Option<String>,
     /// Default seconds before a bash command is killed (default 120).
