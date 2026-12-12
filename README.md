@@ -78,9 +78,13 @@ relative to the config file that replaces `prompts/system.md` at run
 time), and `environment_file` (a path relative to the config file that
 replaces the built-in `prompts/environment.md` template at run time;
 the same placeholders — `{cwd}` `{os}` `{date}` `{git}` `{transcript}`
-`{task}` — are substituted in the same order, so a template without
-other placeholders gives its text verbatim with the task in place of
-`{task}`).
+`{instructions}` `{task}` — are substituted in a single pass, so a
+template without other placeholders gives its text verbatim with the
+task in place of `{task}`, and text that came from a file or from the
+task is never scanned for placeholders again. `{instructions}` expands
+to the instructions files below — each block ending in a newline — or
+to nothing when there are none, so a template without `{instructions}`
+gets no instructions even when the files exist).
 
 ### Environment overrides
 
@@ -107,6 +111,18 @@ Each session is an append-only JSONL file
 measured bare-accurate text and carries nothing else; the environment
 (cwd, os, shell, date, git repository, transcript path, skills, mcp-cli)
 goes in the first user message, followed by the task.
+
+The first user message also carries the instructions files, the way
+Freehand does it: `~/.config/tinyhand/AGENTS.md` (the person's own, in
+the default config's folder), then — in every directory from the git
+repository root (or the cwd when there is no git repository) down to
+the cwd, outermost first — the first of `AGENTS.md` or `CLAUDE.md` that
+exists. Each file becomes a block between `</environment>` and
+`</context>`, its text trimmed and cut at 40,000 characters (the full
+path is named when truncated); a file that cannot be read is skipped,
+and placeholders inside a file (`{task}`, `{cwd}`) stay literal. When
+there are no files nothing is added, and the message is byte-for-byte
+what it was before.
 
 Bash output is written to a file next to the transcript
 (`.tinyhand/sessions/<id>/out/<n>.txt`), the process group is killed

@@ -8,6 +8,6 @@ date: {date}
 skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md
 mcp: run `mcp-cli` to list MCP servers and tools; `mcp-cli info|grep|call`
 </environment>
-</context>
+{instructions}</context>
 
 {task}

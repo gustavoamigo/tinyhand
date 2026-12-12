@@ -260,24 +260,155 @@ fn git_root(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+/// An instructions file is cut at this many characters (Freehand's
+/// `context_block` default); the cut never lands mid UTF-8 character.
+const INSTRUCTIONS_MAX_CHARS: usize = 40_000;
+/// Per directory, the first of these that exists as a file is read.
+const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+
+/// `$HOME` when it is set and non-empty: the folder of the default config
+/// (`~/.config/tinyhand`), and with it the person's own AGENTS.md, lives
+/// under it.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The person's own instructions for every session: AGENTS.md in the
+/// default config's folder, when it exists as a file.
+fn user_instructions_file(home: &Path) -> Option<PathBuf> {
+    let f = home.join(".config/tinyhand/AGENTS.md");
+    f.is_file().then_some(f)
+}
+
+/// The project's instructions files: in every directory from the git root
+/// (or cwd when there is no git repository) down to cwd, outermost first,
+/// the first of `AGENTS.md` / `CLAUDE.md` that exists as a file.
+fn project_instruction_files(cwd: &Path) -> Vec<PathBuf> {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let root = git_root(&cwd).unwrap_or_else(|| cwd.clone());
+    let mut dirs = Vec::new();
+    let mut cur = Some(cwd);
+    while let Some(d) = cur {
+        let is_root = d == root;
+        let parent = d.parent().map(|p| p.to_path_buf());
+        dirs.push(d);
+        if is_root {
+            break;
+        }
+        cur = parent;
+    }
+    dirs.reverse();
+    let mut found = Vec::new();
+    for d in &dirs {
+        for name in PROJECT_FILES {
+            let f = d.join(name);
+            if f.is_file() {
+                found.push(f);
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// One instructions file as a context block: its text with leading and
+/// trailing whitespace trimmed, cut at 40,000 characters (on a char
+/// boundary) with the full path named when it is longer. `None` when the
+/// file cannot be read.
+fn instruction_block(path: &Path, tag: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.chars().count() > INSTRUCTIONS_MAX_CHARS {
+        let cut = text.char_indices().nth(INSTRUCTIONS_MAX_CHARS).map(|(i, _)| i).unwrap_or(text.len());
+        text.truncate(cut);
+        text.push_str(&format!("\n\u{2026}[truncated; full file: {}]", path.display()));
+    }
+    Some(format!("<{tag} path=\"{}\">\n{}\n</{tag}>\n", path.display(), text.trim()))
+}
+
+/// The `{instructions}` value: the person's own AGENTS.md, then the
+/// project's files, each block ending in "\n". Empty when there are no
+/// files, so the first message is byte-for-byte what it always was.
+fn instruction_blocks(cwd: &Path, home: Option<&Path>) -> String {
+    let mut out = String::new();
+    if let Some(home) = home {
+        if let Some(f) = user_instructions_file(home) {
+            if let Some(block) = instruction_block(&f, "user_instructions") {
+                out.push_str(&block);
+            }
+        }
+    }
+    for f in project_instruction_files(cwd) {
+        if let Some(block) = instruction_block(&f, "project_instructions") {
+            out.push_str(&block);
+        }
+    }
+    out
+}
+
+/// Substitute `{name}` placeholders from `values` in a single pass over
+/// `template`: substituted text (the task, file contents) is never scanned
+/// for placeholders again, so an AGENTS.md containing `{task}` stays
+/// literal. A `{...}` that names no placeholder is kept verbatim.
+fn substitute_once(template: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('}') else {
+            out.push('{');
+            continue;
+        };
+        let (name, value) = (&rest[..close], rest);
+        match values.iter().find(|(n, _)| *n == name) {
+            Some((_, v)) => {
+                out.push_str(v);
+                rest = &value[close + 1..];
+            }
+            None => {
+                out.push('{');
+                // `rest` already starts after the `{`; keep scanning it.
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The first user message: the environment block, then the task.
 /// `template_override` (the config's `environment_file`) replaces the
-/// built-in template; the same placeholders are substituted, in the same
-/// order, so a template without other placeholders gives its text verbatim
-/// with the task in place of `{task}`.
+/// built-in template; the same placeholders are substituted in a single
+/// pass, so a template without other placeholders gives its text verbatim
+/// with the task in place of `{task}`, and a template without
+/// `{instructions}` gets no instructions even when the files exist.
 pub fn environment_block(cwd: &Path, session_path: &Path, task: &str, template_override: Option<&str>) -> String {
+    let template = template_override.unwrap_or(ENVIRONMENT_TEMPLATE);
     let git = match git_root(cwd) {
         Some(root) => format!("git repository: {}\n", root.display()),
         None => String::new(),
     };
-    let mut out = template_override.unwrap_or(ENVIRONMENT_TEMPLATE).to_string();
-    out = out.replace("{cwd}", &cwd.display().to_string());
-    out = out.replace("{os}", &os_description());
-    out = out.replace("{date}", &civil_date(SystemTime::now()));
-    out = out.replace("{git}", &git);
-    out = out.replace("{transcript}", &session_path.display().to_string());
-    out = out.replace("{task}", task);
-    out
+    let instructions = if template.contains("{instructions}") {
+        instruction_blocks(cwd, home_dir().as_deref())
+    } else {
+        String::new()
+    };
+    let os = os_description();
+    let date = civil_date(SystemTime::now());
+    let cwd_s = cwd.display().to_string();
+    let session_s = session_path.display().to_string();
+    let values: [(&str, &str); 7] = [
+        ("cwd", &cwd_s),
+        ("os", &os),
+        ("date", &date),
+        ("git", &git),
+        ("transcript", &session_s),
+        ("instructions", &instructions),
+        ("task", task),
+    ];
+    substitute_once(template, &values)
 }
 
 // ---------------------------------------------------------------------------
@@ -1979,6 +2110,187 @@ mod tests {
         // Not a git repository: no git line.
         assert!(!block.contains("git repository:"), "{block}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tests that read `$HOME` hold this lock, so they never see each
+    /// other's `$HOME` (and the real one is never read).
+    static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Run `f` with `$HOME` pointed at an empty temporary directory, so
+    /// the real one is never read; the previous value is restored after.
+    fn with_empty_home<R>(f: impl FnOnce() -> R) -> R {
+        let _guard = HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("th-envhome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = std::env::var_os("HOME");
+        std::env::set_var("HOME", &dir);
+        let out = f();
+        match old {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("th-instr-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn substitute_once_never_rescans_substituted_text() {
+        // A value containing another placeholder stays literal.
+        let out = substitute_once("a{v}b{w}", &[("v", "{w}"), ("w", "W")]);
+        assert_eq!(out, "a{w}bW");
+        // Unknown placeholders and stray braces are kept verbatim.
+        assert_eq!(substitute_once("{x} { {y}", &[("v", "V")]), "{x} { {y}");
+        // A template without placeholders passes through untouched.
+        assert_eq!(substitute_once("plain text", &[("v", "V")]), "plain text");
+    }
+
+    #[test]
+    fn user_file_only_appears_as_user_instructions() {
+        let cwd = temp_dir("useronly");
+        let home = temp_dir("userhome");
+        let user = home.join(".config/tinyhand/AGENTS.md");
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, "  my own rules  \n").unwrap();
+        let blocks = instruction_blocks(&cwd, Some(&home));
+        assert_eq!(
+            blocks,
+            format!("<user_instructions path=\"{}\">\nmy own rules\n</user_instructions>\n", user.display())
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn project_files_run_from_the_root_to_cwd_outermost_first() {
+        let repo = temp_dir("repo");
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "root rules").unwrap();
+        let sub = repo.join("sub/deeper");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(repo.join("sub/CLAUDE.md"), "sub rules").unwrap();
+        // No file in the innermost directory: only the two above are read.
+        let repo = repo.canonicalize().unwrap();
+        let sub = sub.canonicalize().unwrap();
+        let blocks = instruction_blocks(&sub, None);
+        assert_eq!(
+            blocks,
+            format!(
+                "<project_instructions path=\"{}\">\nroot rules\n</project_instructions>\n\
+                 <project_instructions path=\"{}\">\nsub rules\n</project_instructions>\n",
+                repo.join("AGENTS.md").display(),
+                repo.join("sub/CLAUDE.md").display()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_directory_with_both_files_takes_agents_md_only() {
+        let repo = temp_dir("both");
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "chosen").unwrap();
+        std::fs::write(repo.join("CLAUDE.md"), "ignored").unwrap();
+        let blocks = instruction_blocks(&repo, None);
+        assert_eq!(blocks.matches("<project_instructions").count(), 1, "{blocks}");
+        assert!(blocks.contains("chosen"), "{blocks}");
+        assert!(!blocks.contains("ignored"), "{blocks}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn no_instruction_files_add_nothing() {
+        let cwd = temp_dir("empty");
+        assert_eq!(instruction_blocks(&cwd, None), "");
+        let home = temp_dir("emptyhome");
+        assert_eq!(instruction_blocks(&cwd, Some(&home)), "");
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn long_files_are_cut_at_forty_thousand_characters() {
+        let repo = temp_dir("long");
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        // 39,999 ASCII chars, then a two-byte character starting exactly at
+        // the cut, then more: the cut keeps the character whole.
+        let text = format!("{}\u{e9}{}", "a".repeat(39_999), "b".repeat(50_000));
+        let file = repo.join("AGENTS.md");
+        std::fs::write(&file, &text).unwrap();
+        let blocks = instruction_blocks(&repo, None);
+        let path = repo.canonicalize().unwrap().join("AGENTS.md");
+        assert!(
+            blocks.contains(&format!("{}\u{e9}\n\u{2026}[truncated; full file: {}]", "a".repeat(39_999), path.display())),
+            "{blocks}"
+        );
+        // The cut never lands mid UTF-8 character: the tail is gone.
+        assert!(!blocks.contains('b'), "{blocks}");
+        assert!(blocks.ends_with("</project_instructions>\n"), "{blocks}");
+        // Exactly 40,000 characters is not longer, so nothing is cut.
+        let exact = "x".repeat(40_000);
+        std::fs::write(&file, &exact).unwrap();
+        let blocks = instruction_blocks(&repo, None);
+        assert!(blocks.contains(&exact), "{blocks}");
+        assert!(!blocks.contains("truncated"), "{blocks}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn placeholders_inside_instruction_files_stay_literal() {
+        with_empty_home(|| {
+            let repo = temp_dir("literal");
+            std::fs::create_dir(repo.join(".git")).unwrap();
+            std::fs::write(repo.join("AGENTS.md"), "keep {task} and {cwd} literal").unwrap();
+            let block = environment_block(&repo, &repo.join("s.jsonl"), "do the task", Some("T{instructions}K{task}"));
+            assert!(block.contains("keep {task} and {cwd} literal"), "{block}");
+            assert!(!block.contains("{instructions}"), "{block}");
+            // The task is substituted at its own placeholder, once.
+            assert!(block.contains("Kdo the task"), "{block}");
+            let _ = std::fs::remove_dir_all(&repo);
+        });
+    }
+
+    #[test]
+    fn environment_file_without_the_placeholder_gets_no_instructions() {
+        // Even with instruction files on disk, a template without
+        // {instructions} (the benchmark rig's) is unchanged.
+        let repo = temp_dir("noholder");
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("AGENTS.md"), "project rules").unwrap();
+        let template = "<environment>\ncwd: /app\n</environment>\n\n{task}\n";
+        let block = environment_block(&repo, &repo.join("s.jsonl"), "do the task", Some(template));
+        assert_eq!(block, "<environment>\ncwd: /app\n</environment>\n\ndo the task\n");
+        assert!(!block.contains("project rules"), "{block}");
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn no_instruction_files_gives_the_first_message_unchanged() {
+        with_empty_home(|| {
+            let dir = temp_dir("unchanged");
+            let session = dir.join("s.jsonl");
+            let block = environment_block(&dir, &session, "do the task", None);
+            let expected = format!(
+                "<context>\n<environment>\ncwd: {}\nos: {}\nshell: bash (commands run in bash -c)\n\
+                 date: {}\ntranscript: {}\n\
+                 skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md\n\
+                 mcp: run `mcp-cli` to list MCP servers and tools; `mcp-cli info|grep|call`\n\
+                 </environment>\n</context>\n\ndo the task\n",
+                dir.display(),
+                os_description(),
+                civil_date(SystemTime::now()),
+                session.display()
+            );
+            assert_eq!(block, expected);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     #[test]
