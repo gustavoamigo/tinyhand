@@ -647,6 +647,43 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     return;
                 }
             };
+            // A loaded session re-runs the session-start scripts (the user's
+            // and a trusted project's) with the cwd and mcpServers this
+            // request passes, so a reopened session gets fresh MCP settings;
+            // session.env is rewritten from scratch. Their text is discarded —
+            // the first message is already in the history.
+            let (config, client_name, mcp_servers) = {
+                let shared = acp.shared.lock().unwrap();
+                (
+                    shared.config.clone(),
+                    shared.client_name.clone(),
+                    params
+                        .get("mcpServers")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "[]".to_string()),
+                )
+            };
+            let model_id = {
+                let shared = acp.shared.lock().unwrap();
+                let alias = shared
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.model_alias.clone())
+                    .or_else(|| shared.config.default_model.clone())
+                    .unwrap_or_default();
+                shared
+                    .config
+                    .models
+                    .get(&alias)
+                    .map(|d| d.id.clone())
+                    .unwrap_or_default()
+            };
+            if let Err(e) =
+                agent::run_session_start(&config, &cwd, &path, "acp", &client_name, &mcp_servers, &model_id)
+            {
+                acp.error(id, -32603, e);
+                return;
+            }
             // Register the loaded session so session/prompt works on it.
             let config_options = {
                 let mut shared = acp.shared.lock().unwrap();
@@ -657,10 +694,10 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     cancel: Arc::new(AtomicBool::new(false)),
                     child: Arc::new(Mutex::new(None)),
                     busy: Arc::new(AtomicBool::new(false)),
-                    // A loaded session is not a session start: the script
-                    // is not re-run, and its env file is read again.
+                    // The scripts re-ran above for their side effects; their
+                    // text is discarded (the first message is in the history).
                     session_start_text: String::new(),
-                    mcp_servers_json: "[]".to_string(),
+                    mcp_servers_json: mcp_servers,
                 });
                 let current = shared
                     .sessions

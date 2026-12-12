@@ -91,6 +91,8 @@ character estimate), `system_prompt_file`, `environment_file` and
 `session_start`. Environment overrides: `TINYHAND_MODEL`, `TINYHAND_SHELL`,
 `TINYHAND_SANDBOX`, `TINYHAND_NET`.
 
+A project session script (`.tinyhand/session.sh` in a folder, or the file `session_start` names) runs only when you trust that folder with `tinyhand --trust`. Trust covers the script file only — not the other files it reads from the repository.
+
 Every key with its default, and every environment variable: [SPEC.md §4](SPEC.md#4-configuration-configrs).
 
 ## Where to read next

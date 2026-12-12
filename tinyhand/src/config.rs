@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde_json::Value;
 
 /// Wire protocol adapter used to talk to a provider endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -87,10 +88,14 @@ pub struct Config {
     #[serde(default)]
     pub environment_file: Option<String>,
     /// Names a session-start script (a path relative to the config file,
-    /// like `system_prompt_file`); refused in the project config, where a
-    /// repository must never run code by being opened.
+    /// like `system_prompt_file`). In the user config it is the user's own
+    /// script; in the project config it names the project script, which runs
+    /// only when its folder is trusted (§ folder trust).
     #[serde(default)]
     pub session_start: Option<String>,
+    /// Seconds before a session-start script is killed (default 10).
+    #[serde(default)]
+    pub session_start_timeout_s: Option<u64>,
     /// Default seconds before a bash command is killed (default 120).
     #[serde(default)]
     pub bash_timeout_s: Option<u64>,
@@ -103,6 +108,10 @@ pub struct Config {
     /// Where this config was loaded from (for `system_prompt_file`).
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+    /// True when this config is the project config (`./.tinyhand/config.json`),
+    /// whose `session_start` names the project script rather than the user's.
+    #[serde(skip)]
+    pub from_project_config: bool,
 }
 
 /// A model alias resolved to everything the agent loop needs.
@@ -140,15 +149,21 @@ impl Config {
     pub fn load() -> Result<Config, String> {
         for path in Self::candidate_paths() {
             if path.is_file() {
-                let cfg = Self::load_from(&path)?;
-                // A repository must never run code by being opened: the
-                // project-local config cannot name a session-start script.
-                if cfg.session_start.is_some() && path == Path::new("./.tinyhand/config.json") {
+                let mut cfg = Self::load_from(&path)?;
+                if path == Path::new("./.tinyhand/config.json") {
+                    // Folder trust is honoured only in the user's own config;
+                    // `trusted_folders` in the project config is an error.
                     let named = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-                    return Err(format!(
-                        "session_start is refused in the project config {}: a repository must never run code by being opened",
-                        named.display()
-                    ));
+                    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&path)
+                        .map_err(|e| format!("cannot read config {}: {e}", path.display()))?)
+                        .map_err(|e| format!("invalid config {}: {e}", named.display()))?;
+                    if raw.get("trusted_folders").is_some() {
+                        return Err(format!(
+                            "trusted_folders is honoured only in ~/.config/tinyhand/config.json, not in the project config {}",
+                            named.display()
+                        ));
+                    }
+                    cfg.from_project_config = true;
                 }
                 return Ok(cfg);
             }

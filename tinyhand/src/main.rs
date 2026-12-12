@@ -14,7 +14,7 @@ mod agent;
 mod config;
 mod sandbox;
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -55,6 +55,39 @@ fn main() {
         return;
     }
 
+    // Folder trust management: `tinyhand --trust [path]` / `--untrust [path]`.
+    if let Some(pos) = args.iter().position(|a| a == "--trust" || a == "--untrust") {
+        let trust = args[pos] == "--trust";
+        let path = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        if trust {
+            match agent::trust_add(&path) {
+                Ok((folder, script, hash)) => {
+                    println!("tinyhand: trusted folder {}", folder.display());
+                    println!("tinyhand: project script {}", script.display());
+                    println!("tinyhand: sha256 {hash}");
+                }
+                Err(e) => {
+                    eprintln!("tinyhand: {e}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            let folder = agent::project_folder(&path);
+            match agent::trust_remove(&path) {
+                Ok(true) => println!("tinyhand: removed the trust for {}", folder.display()),
+                Ok(false) => println!("tinyhand: {} was not trusted", folder.display()),
+                Err(e) => {
+                    eprintln!("tinyhand: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
+
     // CLI mode.
     let mut model_alias: Option<String> = None;
     let mut session: Option<PathBuf> = None;
@@ -88,6 +121,26 @@ fn main() {
     let session_path = session.unwrap_or_else(|| agent::new_session_path(&cwd));
     // Tell the user where the transcript lives so they can resume with --session.
     eprintln!("tinyhand: session: {}", session_path.display());
+
+    // The project session script trust prompt: when stdin is a terminal and
+    // an untrusted or changed project script is found, ask once before the
+    // session starts. ACP never reaches here, and a non-terminal never asks.
+    if io::stdin().is_terminal() {
+        agent::prompt_project_script_trust(&cwd, &mut |script, hash| {
+            eprintln!("tinyhand: project session script {} (sha256 {hash})", script.display());
+            eprint!("Run this folder's session script? [y/N] ");
+            let _ = io::stderr().flush();
+            let mut answer = String::new();
+            match io::stdin().lock().read_line(&mut answer) {
+                Ok(0) => false,
+                Ok(_) => {
+                    let a = answer.trim().to_ascii_lowercase();
+                    a == "y" || a == "yes"
+                }
+                Err(_) => false,
+            }
+        });
+    }
 
     let mut agent = Agent::new(cfg, model, session_path.clone(), cwd.clone());
     let cancel = AtomicBool::new(false);

@@ -109,6 +109,8 @@ tinyhand -m <model> "<prompt>"            # pick a configured model alias
 tinyhand --session <path> "<prompt>"      # resume or target a context.jsonl
 tinyhand                                 # interactive REPL (stdin loop)
 tinyhand --acp                            # ACP v1 agent over stdin/stdout
+tinyhand --trust [path]                   # trust the folder's project session script (§13)
+tinyhand --untrust [path]                 # remove that trust
 tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
 ```
 
@@ -129,6 +131,14 @@ tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
 * **Frontend:** the CLI prints assistant text to stdout; tool calls and
   results go to stderr (`[tool] <name> <arguments>` and a 200-character
   `[result]` preview). The cancel flag is reset before every turn.
+* **Folder trust:** `--trust [path]` records the folder's project session
+  script in the user config's `trusted_folders` (§13) and prints the folder,
+  script and hash; `--untrust [path]` removes the entry. Both need no config
+  or model and exit after printing. Before a CLI session starts — single-shot
+  or REPL — when stdin is a terminal and an untrusted or changed project
+  script is found, tinyhand asks once on stderr (`Run this folder's session
+  script? [y/N]`); `y`/`yes` saves the trust and runs the script, anything
+  else skips it. With no terminal it never asks, and under ACP it never asks.
 * **`__exec`:** the internal sandboxed self-re-exec target (§14); it never
   loads a config or runs an agent.
 
@@ -183,7 +193,9 @@ environment variables named by `api_key_env`.
 | `models.<alias>.send_reasoning` | auto | `"true"`/`"on"`/`"false"`/`"off"` override; auto sends earlier `reasoning_content` back for qwen[3-9]/qwq, deepseek-reasoner/v3.2+/flash/r\d+/v4+, kimi-k2+, glm-4.5+/glm-5+, minimax-m2+ (§9) |
 | `system_prompt_file` | — | Path (relative to the config file) replacing `prompts/system.md` at run time |
 | `environment_file` | — | Path (relative to the config file) replacing the `prompts/environment.md` template (§6) |
-| `session_start` | — | Path (relative to the config file) naming the session-start script (§13); **refused in the project config** — a repository must never run code by being opened |
+| `session_start` | — | User config: path (relative to the config file) naming the user's session-start script (§13). Project config: path naming the **project** session script, which runs only when its folder is trusted (§13) |
+| `session_start_timeout_s` | `10` | Seconds before each session-start script's process group is killed (§13) |
+| `trusted_folders` | — | User config only: `{"<folder>": "<sha256 of the project script>"}` (§13); in the project config an error naming the key and the file |
 | `bash_timeout_s` | `120` | Default seconds before a bash command's process group is killed |
 | `request_timeout_s` | `1800` | Global timeout on a whole provider request |
 | `compaction.enabled` | `true` | Automatic compaction on/off (§10) |
@@ -262,7 +274,7 @@ skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md
 | `{transcript}` | The session's `context.jsonl` path, as displayed |
 | `{mcp}` | The mcp-cli line — `mcp: run \`mcp-cli\` to list MCP servers and tools; \`mcp-cli info|grep|call\`` — or nothing. The line is only considered when the template contains `{mcp}`, and only when mcp-cli would find a config by its own search order (§15): `$MCP_CONFIG_PATH` set and non-empty (the session's env-file variables count ahead of the process environment, §13), else `mcp_servers.json` in the session's cwd, else `~/.config/mcp/mcp_servers.json` |
 | `{instructions}` | The instructions blocks, or nothing. Only considered when the template contains `{instructions}`: first the person's own `~/.config/tinyhand/AGENTS.md` (when `$HOME` is set and non-empty and the file exists), then — in every directory from the git repository root (or the cwd when there is no git repository) down to the cwd, outermost first — the first of `AGENTS.md` or `CLAUDE.md` that exists. Each file becomes a `<user_instructions path="...">` / `<project_instructions path="...">` block: its text trimmed, cut at 40,000 characters on a char boundary with `…[truncated; full file: <path>]` appended when longer; a file that cannot be read is skipped. Blocks sit between `</environment>` and `</context>`, each ending in a newline |
-| `{session_start}` | The session-start script's stdout (§13), verbatim with `\n` added when it does not end in one; nothing when empty or whitespace-only, and nothing when no script ran. Only considered when the template contains `{session_start}` |
+| `{session_start}` | The session-start scripts' output (§13): the user script's text then a trusted project script's text, each cut at 40,000 characters on a char boundary and given a trailing `\n`; nothing when empty or whitespace-only, and nothing when no script ran. Only considered when the template contains `{session_start}` |
 | `{task}` | The user's task (the CLI prompt argument or REPL line; the ACP prompt's text blocks joined with `\n`) |
 
 `environment_file` replaces the whole template; the same placeholders are
@@ -279,8 +291,8 @@ completed (or was cancelled mid-way).
 
 **Session start.** The context is loaded from the session's
 `context.jsonl`. When it is empty, the session starts: the session-start
-script runs (§13 — the CLI runs it here; the ACP frontend ran it at
-`session/new` and hands its stdout in), the session's env file is read
+scripts run (§13 — the CLI runs them here; the ACP frontend ran them at
+`session/new` and hands their stdout in), the session's env file is read
 (§13), the system message is appended, and the first user message (§6) is
 appended. When the context is not empty (a resume), no script runs, but
 the session's env file is read again, and the prompt is appended as a user
@@ -502,8 +514,8 @@ again, the run fails with the provider's original error. Recovery respects
 * **Rewrites:** compaction rewrites the whole transcript in place (§10);
   everything else only appends.
 * **Resume:** the CLI resumes with `--session <path>`; ACP with
-  `session/list` + `session/load` (§12). A resumed session re-reads
-  `session.env` but does not re-run the session-start script.
+  `session/list` + `session/load` (§12). A CLI resume re-reads `session.env`
+  but does not re-run the scripts; ACP `session/load` re-runs them (§12).
 
 ## 12. ACP Frontend (`acp.rs`)
 
@@ -521,11 +533,11 @@ and cancels while a prompt runs. stdout is mutex-guarded.
 | Method | Behavior |
 | :----- | :------- |
 | `initialize` | Records `clientCapabilities.elicitation.form` (presence enables the `ask_user` tool and `elicitation/create`) and `clientInfo.name`; responds with `protocolVersion: 1`, `agentCapabilities` (`loadSession: true`, `sessionCapabilities.list`, `promptCapabilities: {image: false, audio: false, embeddedContext: true}`) and `agentInfo` (name/title `tinyhand`, the crate version) |
-| `session/new` | Canonicalizes `cwd` (default `.`), creates a fresh transcript (§11), runs the session-start script once (§13 — its failure fails the call with `-32603`), records `mcpServers` verbatim for the script and the session, and responds with `sessionId` (the transcript's file stem), `models` (`availableModels` from the configured aliases, `currentModelId` = `default_model`) and the `model` `configOptions` selector. The session's model alias starts at `default_model`; when that is unset the alias is empty and prompts fail with an unknown-alias error until the client selects a model |
+| `session/new` | Canonicalizes `cwd` (default `.`), creates a fresh transcript (§11), runs the session-start scripts (§13 — the user's, then a trusted project script; their failure fails the call with `-32603`), records `mcpServers` verbatim for the scripts and the session, and responds with `sessionId` (the transcript's file stem), `models` (`availableModels` from the configured aliases, `currentModelId` = `default_model`) and the `model` `configOptions` selector. The session's model alias starts at `default_model`; when that is unset the alias is empty and prompts fail with an unknown-alias error until the client selects a model |
 | `session/prompt` | Joins the prompt's text blocks with `\n`; rejects a second concurrent prompt on the same session (`-32603`) and an unknown session (`-32602`); resets the cancel flag; runs the agent loop (§7) and responds `stopReason: "end_turn"` or `"cancelled"`, or the error (`-32603`) |
 | `session/cancel` | Sets the session's cancel flag, kills the running bash process group, and unblocks any pending elicitation with `action: "cancel"` (the model receives `[elicitation cancelled; no answer provided]`); responds `{}` |
 | `session/list` | Enumerates `<cwd>/.tinyhand/sessions/*.jsonl` (the client's `cwd`, else the process cwd) as `{sessionId, cwd, title, updatedAt}` (`updatedAt` = the file's mtime, ISO 8601 UTC), plus in-memory sessions not yet on disk |
-| `session/load` | Finds the transcript (in-memory session, else `<cwd>/.tinyhand/sessions/<id>.jsonl`; unknown → `-32602`), registers it so prompts work on it (the script is not re-run), replays the transcript as `session/update` notifications (user text, assistant text, completed tool calls), and responds with the `configOptions` |
+| `session/load` | Finds the transcript (in-memory session, else `<cwd>/.tinyhand/sessions/<id>.jsonl`; unknown → `-32602`), re-runs the session-start scripts (§13) with the request's `cwd` and `mcpServers`, rewriting `session.env` from scratch so a reopened session gets fresh MCP settings (their text is discarded — the first message is already in the history; a failure fails the call with `-32603`), registers it so prompts work on it, replays the transcript as `session/update` notifications (user text, assistant text, completed tool calls), and responds with the `configOptions` |
 | `session/set_model` | Switches the session's model alias (`{sessionId, modelId}`); unknown session or model → `-32602`; responds `{}` |
 | `session/set_config_option` | The ACP v1 option change (`{sessionId, configId, value}`); only `configId: "model"` is known (anything else → `-32602`); shares the model-switch code path and responds with the full `configOptions` list |
 
@@ -555,55 +567,92 @@ Verified end-to-end with T3 Code 0.1.13; Zed is untested.
 
 ## 13. The Session-Start Script
 
-A session-start script runs once when a session starts: a new CLI session
-and every ACP `session/new` — not on resume. It is the `session_start`
-config key (a path relative to the config file), else
-`~/.config/tinyhand/session.sh` when it exists as a file. Without a script,
-a session start does exactly what it always did. A `session_start` key in
-the project config is refused (§4).
+A session start can run two scripts, in order: the **user's** own script,
+then the folder's **project** script when that folder is trusted. They run
+when a session starts — a new CLI session, every ACP `session/new`, and every
+ACP `session/load` — not on a CLI resume. Without a script, a session start
+does exactly what it always did.
 
-**How it runs:** `bash <path>` by argv — no value ever enters a command
-string — in the session's cwd, stdin from `/dev/null`, outside the sandbox,
-in its own process group, with a 30-second timeout that kills the whole
-tree. Its stdout and stderr go to files, never pipes. tinyhand's
+**The user's script** is the `session_start` config key (a path relative to
+the config file), else `~/.config/tinyhand/session.sh` when it exists as a
+file. The project config's `session_start` is not the user's script — it
+names the project script below.
+
+**The project script** belongs to the session's **project folder**: the git
+root of the cwd, or the cwd itself outside a repository (canonical path). It
+is `.tinyhand/session.sh` in that folder, else the file named by
+`session_start` in the folder's `.tinyhand/config.json` (resolved against
+that config's directory). A repository must never run code by being opened,
+so a project script runs **only when its folder is trusted**.
+
+**Folder trust** is stored only in the user config's `trusted_folders`: a map
+of the canonical folder path to the SHA-256 (hex) of the project script that
+was trusted. The key is honoured nowhere else — in the project config it is
+an error naming the key and the file (§4). The project script runs only when
+its folder is listed **and** the script's current hash matches; otherwise it
+is skipped with one line on stderr naming the script, why (the folder is not
+trusted, or the script changed since it was trusted), and how to allow it
+(`tinyhand --trust <folder>`), and the session starts normally. A folder is
+trusted by `tinyhand --trust [path]` (the cwd's folder when no path), which
+writes the entry to the user config — creating the file when missing, keeping
+every other key — and prints the folder, script and hash; `tinyhand --untrust
+[path]` removes the entry. When stdin is a terminal (single-shot or REPL) and
+an untrusted or changed project script is found, tinyhand asks once on stderr
+before the session starts — the script path and hash, then `Run this folder's
+session script? [y/N]`; `y`/`yes` saves the trust and runs it, anything else
+skips it. With no terminal it never asks, and under ACP it never asks.
+
+**How they run:** each script runs `bash <path>` by argv — no value ever
+enters a command string — in the session's cwd, stdin from `/dev/null`,
+outside the sandbox, in its own process group, with the
+`session_start_timeout_s` timeout (default 10 seconds) that kills the whole
+tree. Their stdout and stderr go to files, never pipes. tinyhand's
 environment plus:
 
 | Variable | Value |
 | :--------------------- | :---------------------------------------------------------------------------------- |
 | `TINYHAND_CWD` | the session's cwd |
-| `TINYHAND_SESSION_DIR` | the session's own folder, created before the script runs |
+| `TINYHAND_SESSION_DIR` | the session's own folder, created before the first script runs |
 | `TINYHAND_MODE` | `cli` or `acp` |
 | `TINYHAND_CLIENT` | the ACP client's `clientInfo.name`, empty in the CLI or when absent |
 | `TINYHAND_MODEL` | the model id in use |
-| `TINYHAND_MCP_SERVERS` | `session/new`'s `mcpServers` array, as compact JSON exactly as received (`[]` in the CLI or when absent) |
-| `TINYHAND_ENV_FILE` | `<session dir>/session.env`, created empty before the script runs |
+| `TINYHAND_MCP_SERVERS` | `session/new`'s (or `session/load`'s) `mcpServers` array, as compact JSON exactly as received (`[]` in the CLI or when absent) |
+| `TINYHAND_ENV_FILE` | `<session dir>/session.env`, created empty before the first script runs |
 
 **Two outputs:**
 
-* **Text:** stdout becomes the `{session_start}` text (§6) — verbatim, with
-  `\n` added when it does not end in one; empty or whitespace-only output
-  gives nothing. The script's stderr goes to tinyhand's stderr.
-* **Variables:** after the script exits, `<session dir>/session.env` is
-  read: each non-empty line must be `NAME=value`, NAME matching
+* **Text:** each script's stdout is cut at 40,000 characters (on a char
+  boundary) with `\n…[truncated at 40,000 characters]` appended when longer,
+  then `\n` is added when it does not end in one; empty or whitespace-only
+  output gives nothing. The user script's text followed by the project
+  script's text becomes the `{session_start}` text (§6). Each script's
+  stderr goes to tinyhand's stderr.
+* **Variables:** the project script appends to the same `session.env` the
+  user script wrote. After both exit, `<session dir>/session.env` is read:
+  each non-empty line must be `NAME=value`, NAME matching
   `[A-Za-z_][A-Za-z0-9_]*`, the value the rest of the line taken literally
   (no quotes, no expansion); any other line fails the session start, naming
   the line number. The variables are added to the environment of every
   command the model runs in that session (bash tool, sandboxed children),
   and the first message's `{mcp}` check sees them — a script that sets
-  `MCP_CONFIG_PATH` turns the line on. On resume the env file is read again,
-  so a resumed session keeps them; the script is not re-run. No names are
-  refused.
+  `MCP_CONFIG_PATH` turns the line on. On a CLI resume the env file is read
+  again, so a resumed session keeps them; the scripts are not re-run. ACP
+  `session/load` re-runs the scripts with the request's `cwd` and
+  `mcpServers`, rewriting `session.env` from scratch, and discards their text
+  (the first message is already in the history). No names are refused.
 
 A non-zero exit, the timeout, or a script that cannot be started fails the
 session start with an error naming the script and including the end (last
-2,000 characters) of its stderr; in ACP, `session/new` returns that error.
+2,000 characters) of its stderr; in ACP, `session/new` and `session/load`
+return that error.
 
-**Risk:** the script runs unsandboxed with the user's rights; variables it
-sets apply to every command the model runs, and some change what runs
-(`BASH_ENV`, `LD_PRELOAD`, `PATH` and the like); what it prints is read by
-the model, so text from the client can carry instructions;
-`TINYHAND_MCP_SERVERS` may hold tokens. Run tinyhand privately, in an
-environment you control.
+**Risk:** the scripts run unsandboxed with the user's rights; the project
+script is code from the repository, so trusting a folder trusts that script
+file — not the other files it reads from the repository. Variables they set
+apply to every command the model runs, and some change what runs (`BASH_ENV`,
+`LD_PRELOAD`, `PATH` and the like); what they print is read by the model, so
+text from the client can carry instructions; `TINYHAND_MCP_SERVERS` may hold
+tokens. Run tinyhand privately, in an environment you control.
 
 ## 14. Sandbox (`sandbox.rs`, `--features sandbox`)
 

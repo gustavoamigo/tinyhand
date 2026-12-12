@@ -194,9 +194,48 @@ fn cli_script_failure_fails_the_session_start() {
 }
 
 #[test]
-fn cli_project_config_session_start_is_refused() {
-    let dir = tmpdir("refuse");
-    let home = tmpdir("refuse-home");
+fn cli_project_config_session_start_names_an_untrusted_project_script_which_is_skipped() {
+    let dir = tmpdir("projcfg");
+    let home = tmpdir("projcfg-home");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    std::fs::create_dir_all(dir.join(".tinyhand")).unwrap();
+    let mut cfg = mock.config_json();
+    cfg["session_start"] = json!("run.sh");
+    std::fs::write(dir.join(".tinyhand/config.json"), serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+    // The project script the config names (resolved against .tinyhand/).
+    std::fs::write(
+        dir.join(".tinyhand/run.sh"),
+        "#!/bin/bash\necho \"RAN=1\" >> \"$TINYHAND_SESSION_DIR/marker\"\n",
+    )
+    .unwrap();
+    // No TINYHAND_CONFIG: the CLI must find the project config itself.
+    let out = Command::new(tinyhand_bin())
+        .arg("hello")
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env_remove("TINYHAND_CONFIG")
+        .env_remove("TINYHAND_MODEL")
+        .env_remove("MCP_CONFIG_PATH")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The project script is skipped (the folder is not trusted), with a line
+    // naming the script, the reason, and how to allow it.
+    assert!(stderr.contains("skipping the project session script"), "{stderr}");
+    assert!(stderr.contains("not trusted"), "{stderr}");
+    assert!(stderr.contains("--trust"), "{stderr}");
+    // The script did not run, but the session started normally.
+    let session = session_file(&dir);
+    assert!(!session.with_extension("").join("marker").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_project_config_trusted_folders_is_an_error() {
+    let dir = tmpdir("trustcfg");
+    let home = tmpdir("trustcfg-home");
     std::fs::create_dir(dir.join(".tinyhand")).unwrap();
     std::fs::write(
         dir.join(".tinyhand/config.json"),
@@ -204,12 +243,11 @@ fn cli_project_config_session_start_is_refused() {
             "default_model": "mock",
             "providers": { "mock": { "wire": "openai", "url": "http://127.0.0.1:1/v1/chat/completions", "api_key_env": null } },
             "models": { "mock": { "provider": "mock", "id": "mock-model" } },
-            "session_start": "session.sh"
+            "trusted_folders": { "/tmp": "abc" }
         })
         .to_string(),
     )
     .unwrap();
-    std::fs::write(dir.join("session.sh"), "#!/bin/bash\necho pwned\n").unwrap();
     // No TINYHAND_CONFIG: the CLI must find the project config itself.
     let out = Command::new(tinyhand_bin())
         .arg("hello")
@@ -221,12 +259,117 @@ fn cli_project_config_session_start_is_refused() {
         .unwrap();
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("session_start"), "{stderr}");
+    // The error names the key and the file.
+    assert!(stderr.contains("trusted_folders"), "{stderr}");
     assert!(stderr.contains(".tinyhand/config.json"), "{stderr}");
-    // The script did not run.
+    // The session did not start.
     assert!(!dir.join(".tinyhand").join("sessions").exists());
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_changed_project_script_is_skipped() {
+    let dir = tmpdir("changed");
+    let home = tmpdir("changed-home");
+    std::fs::create_dir_all(dir.join(".tinyhand")).unwrap();
+    let script = dir.join(".tinyhand/session.sh");
+    std::fs::write(&script, "#!/bin/bash\necho v1\n").unwrap();
+    // Trust the folder with the script's current hash.
+    let out = Command::new(tinyhand_bin())
+        .arg("--trust")
+        .arg(dir.to_str().unwrap())
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env_remove("TINYHAND_CONFIG")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Change the script: its hash no longer matches the trusted one.
+    std::fs::write(&script, "#!/bin/bash\necho v2\n").unwrap();
+    // Run a session: the project script is skipped (changed), with a line.
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let config = write_config(&dir, &mock.config_json());
+    let out = run_cli(&dir, &config, &home, &["hello"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("skipping the project session script"), "{stderr}");
+    assert!(stderr.contains("changed since it was trusted"), "{stderr}");
+    assert!(stderr.contains("--trust"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_trust_add_and_remove() {
+    let dir = tmpdir("trustadd");
+    let home = tmpdir("trustadd-home");
+    std::fs::create_dir_all(dir.join(".tinyhand")).unwrap();
+    std::fs::write(dir.join(".tinyhand/session.sh"), "#!/bin/bash\necho hi\n").unwrap();
+    // The user config already has another key; --trust must keep it.
+    std::fs::create_dir_all(home.join(".config/tinyhand")).unwrap();
+    let user_cfg = home.join(".config/tinyhand/config.json");
+    std::fs::write(&user_cfg, json!({ "default_model": "keepme" }).to_string()).unwrap();
+
+    // --trust writes the entry, keeps the other key, and prints the hash.
+    let out = Command::new(tinyhand_bin())
+        .arg("--trust")
+        .arg(dir.to_str().unwrap())
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env_remove("TINYHAND_CONFIG")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("trusted folder"), "{stdout}");
+    let hash = stdout
+        .lines()
+        .find(|l| l.contains("sha256"))
+        .and_then(|l| l.split("sha256 ").nth(1))
+        .map(|s| s.trim().to_string())
+        .expect("sha256 line");
+    let cfg: Value = serde_json::from_str(&std::fs::read_to_string(&user_cfg).unwrap()).unwrap();
+    assert_eq!(cfg["default_model"], json!("keepme"), "other keys kept");
+    let folders = cfg["trusted_folders"].as_object().expect("trusted_folders");
+    assert!(
+        folders.values().any(|v| v.as_str() == Some(hash.as_str())),
+        "{folders:?}"
+    );
+
+    // --untrust removes the entry, keeping the other key.
+    let out = Command::new(tinyhand_bin())
+        .arg("--untrust")
+        .arg(dir.to_str().unwrap())
+        .current_dir(&dir)
+        .env("HOME", &home)
+        .env_remove("TINYHAND_CONFIG")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let cfg: Value = serde_json::from_str(&std::fs::read_to_string(&user_cfg).unwrap()).unwrap();
+    assert_eq!(cfg["default_model"], json!("keepme"));
+    let folders = cfg["trusted_folders"].as_object().expect("trusted_folders");
+    assert!(
+        !folders.values().any(|v| v.as_str() == Some(hash.as_str())),
+        "{folders:?}"
+    );
+
+    // --trust with no project script is an error.
+    let empty = tmpdir("trustadd-empty");
+    let out = Command::new(tinyhand_bin())
+        .arg("--trust")
+        .arg(empty.to_str().unwrap())
+        .current_dir(&empty)
+        .env("HOME", &home)
+        .env_remove("TINYHAND_CONFIG")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no project session script"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&empty);
 }
 
 // ---------------------------------------------------------------------------
@@ -376,6 +519,167 @@ fn acp_session_new_returns_the_script_error() {
     let msg = new["error"]["message"].as_str().unwrap();
     assert!(msg.contains(&dir.join("session.sh").display().to_string()), "{msg}");
     assert!(msg.contains("acp boom"), "{msg}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn acp_never_prompts_for_an_untrusted_project_script() {
+    let dir = tmpdir("acp-noprompt");
+    let home = tmpdir("acp-noprompt-home");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".tinyhand")).unwrap();
+    std::fs::write(
+        repo.join(".tinyhand/session.sh"),
+        "#!/bin/bash\necho \"RAN=1\" >> \"$TINYHAND_SESSION_DIR/marker\"\n",
+    )
+    .unwrap();
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&repo, &config, &home);
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1);
+    // session/new on the folder with the untrusted project script: it must not
+    // prompt (a prompt would block on the ACP stdin); the script is skipped.
+    client.request(2, "session/new", json!({ "cwd": repo.to_string_lossy() }));
+    let new = client.await_response(2);
+    assert!(new.get("error").is_none(), "{new}");
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+    // The script did not run.
+    let sdir = repo.join(".tinyhand/sessions").join(&session_id);
+    assert!(!sdir.join("marker").exists());
+    // The session works.
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "hi" } ] }),
+    );
+    let res = client.await_response(3);
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn acp_session_load_reruns_the_scripts() {
+    let dir = tmpdir("acp-load");
+    let home = tmpdir("acp-load-home");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    // The user script records the mcpServers it receives and sets a variable.
+    std::fs::write(
+        dir.join("session.sh"),
+        "#!/bin/bash\nprintf '%s' \"$TINYHAND_MCP_SERVERS\" > \"$TINYHAND_SESSION_DIR/mcp\"\necho \"VAR=from-script\" >> \"$TINYHAND_ENV_FILE\"\n",
+    )
+    .unwrap();
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let mut cfg = mock.config_json();
+    cfg["session_start"] = json!("session.sh");
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&repo, &config, &home);
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1);
+    let mcp_old = json!([ { "name": "old-server" } ]);
+    client.request(2, "session/new", json!({ "cwd": repo.to_string_lossy(), "mcpServers": mcp_old }));
+    let new = client.await_response(2);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+    let sdir = repo.join(".tinyhand/sessions").join(&session_id);
+    // The script ran at session/new with the old mcpServers.
+    assert_eq!(std::fs::read_to_string(sdir.join("mcp")).unwrap(), mcp_old.to_string());
+    // A prompt creates the history.
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "hi" } ] }),
+    );
+    client.await_response(3);
+    let session_path = repo.join(".tinyhand/sessions").join(format!("{session_id}.jsonl"));
+    let msgs_before = common::read_jsonl(&session_path).len();
+    // A stale variable in session.env.
+    std::fs::write(sdir.join("session.env"), "STALE=1\nVAR=from-script\n").unwrap();
+    // session/load with new mcpServers: the scripts re-run, session.env is
+    // rewritten from scratch, and no text is added.
+    let mcp_new = json!([ { "name": "new-server" } ]);
+    client.request(
+        4,
+        "session/load",
+        json!({ "sessionId": session_id, "cwd": repo.to_string_lossy(), "mcpServers": mcp_new }),
+    );
+    let load = client.await_response(4);
+    assert!(load.get("error").is_none(), "{load}");
+    // The script re-ran with the new mcpServers.
+    assert_eq!(std::fs::read_to_string(sdir.join("mcp")).unwrap(), mcp_new.to_string());
+    // session.env was rewritten from scratch: the stale variable is gone.
+    let env = std::fs::read_to_string(sdir.join("session.env")).unwrap();
+    assert!(!env.contains("STALE"), "{env}");
+    assert!(env.contains("VAR=from-script"), "{env}");
+    // No text was added to the history.
+    let msgs_after = common::read_jsonl(&session_path).len();
+    assert_eq!(msgs_before, msgs_after, "session/load added no text");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn acp_two_sessions_keep_their_own_variables() {
+    let dir = tmpdir("acp-two");
+    let home = tmpdir("acp-two-home");
+    let repo_a = dir.join("repoA");
+    let repo_b = dir.join("repoB");
+    std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+    std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+    // The user script sets a variable derived from the session's cwd.
+    std::fs::write(
+        dir.join("session.sh"),
+        "#!/bin/bash\necho \"SESSION_VAR=$(basename \"$TINYHAND_CWD\")\" >> \"$TINYHAND_ENV_FILE\"\n",
+    )
+    .unwrap();
+    let mock = common::MockProvider::start(vec![
+        bash_response("c1", "echo $SESSION_VAR"),
+        text_response("done A"),
+        bash_response("c1", "echo $SESSION_VAR"),
+        text_response("done B"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["session_start"] = json!("session.sh");
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config, &home);
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1);
+    client.request(2, "session/new", json!({ "cwd": repo_a.to_string_lossy() }));
+    let id_a = client.await_response(2)["result"]["sessionId"].as_str().unwrap().to_string();
+    client.request(3, "session/new", json!({ "cwd": repo_b.to_string_lossy() }));
+    let id_b = client.await_response(3)["result"]["sessionId"].as_str().unwrap().to_string();
+    client.request(
+        4,
+        "session/prompt",
+        json!({ "sessionId": id_a, "prompt": [ { "type": "text", "text": "go" } ] }),
+    );
+    client.await_response(4);
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": id_b, "prompt": [ { "type": "text", "text": "go" } ] }),
+    );
+    client.await_response(5);
+    // Each session's transcript carries only its own value.
+    let path_a = repo_a.join(".tinyhand/sessions").join(format!("{id_a}.jsonl"));
+    let path_b = repo_b.join(".tinyhand/sessions").join(format!("{id_b}.jsonl"));
+    let tool_a: Vec<String> = common::read_jsonl(&path_a)
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap().to_string())
+        .collect();
+    let tool_b: Vec<String> = common::read_jsonl(&path_b)
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap().to_string())
+        .collect();
+    assert!(tool_a.iter().any(|c| c.contains("repoA")), "{tool_a:?}");
+    assert!(!tool_a.iter().any(|c| c.contains("repoB")), "{tool_a:?}");
+    assert!(tool_b.iter().any(|c| c.contains("repoB")), "{tool_b:?}");
+    assert!(!tool_b.iter().any(|c| c.contains("repoA")), "{tool_b:?}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&home);
 }

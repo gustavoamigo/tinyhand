@@ -469,34 +469,323 @@ pub fn environment_block(
 }
 
 // ---------------------------------------------------------------------------
-// The session-start script
+// SHA-256 (folder trust is pinned to the project script's hash)
 // ---------------------------------------------------------------------------
 
-/// Seconds before a session-start script is killed.
-pub const SESSION_START_TIMEOUT_S: u64 = 30;
+/// The SHA-256 round constants: the first 32 bits of the fractional parts of
+/// the cube roots of the first 64 primes.
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
 
-/// The session-start script for this config, if any: the `session_start`
-/// config key (a path relative to the config file), else
-/// `~/.config/tinyhand/session.sh` when it exists as a file. `None` when
-/// there is none, and then a session start does exactly what it always did.
+/// SHA-256 of `data`, as lowercase hex. Self-contained (the algorithm is
+/// public domain); the unit tests pin it to the NIST vectors.
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    // Padding: a 0x80 byte, then zeros, then the 64-bit big-endian bit length.
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([block[i * 4], block[i * 4 + 1], block[i * 4 + 2], block[i * 4 + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
+}
+
+/// SHA-256 of a file's bytes, as lowercase hex.
+pub fn sha256_hex_file(path: &Path) -> std::io::Result<String> {
+    let data = std::fs::read(path)?;
+    Ok(sha256_hex(&data))
+}
+
+// ---------------------------------------------------------------------------
+// The session-start script and folder trust
+// ---------------------------------------------------------------------------
+
+/// Default seconds before a session-start script is killed; the
+/// `session_start_timeout_s` config key overrides it.
+pub const DEFAULT_SESSION_START_TIMEOUT_S: u64 = 10;
+
+/// Each script's stdout is cut at this many characters (on a char boundary)
+/// before the newline rule.
+const SESSION_START_TEXT_MAX_CHARS: usize = 40_000;
+
+/// The user's own session-start script, if any: the `session_start` config
+/// key (a path relative to the config file), else `~/.config/tinyhand/session.sh`
+/// when it exists as a file. The project config's `session_start` is not the
+/// user's script — it names the project script (folder trust below). `None`
+/// when there is none, and then a session start does exactly what it always
+/// did.
 pub fn session_start_script(config: &Config) -> Option<PathBuf> {
-    if let Some(p) = config.session_start_path() {
-        return Some(p);
+    if !config.from_project_config {
+        if let Some(p) = config.session_start_path() {
+            return Some(p);
+        }
     }
     let home = home_dir()?;
     let f = home.join(".config/tinyhand/session.sh");
     f.is_file().then_some(f)
 }
 
-/// Run the session-start script, if any, for a session starting now.
-/// `bash <path>` by argv — no value ever enters a command string — in the
-/// session's cwd, stdin from /dev/null, outside the sandbox, with a
-/// 30-second timeout, with tinyhand's environment plus the TINYHAND_*
-/// variables below; the session dir and an empty session.env exist before
-/// it runs. Its stdout becomes the `{session_start}` text; its stderr goes
-/// to tinyhand's stderr. A non-zero exit, the timeout, or a script that
-/// cannot be started fails the session start with an error naming the
-/// script and including the end of its stderr. Returns the stdout text.
+/// The session's project folder: the git root of `cwd`, or `cwd` itself
+/// outside a repository (canonical path).
+pub fn project_folder(cwd: &Path) -> PathBuf {
+    let folder = git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    folder.canonicalize().unwrap_or(folder)
+}
+
+/// The project session script in `folder`, if any: `.tinyhand/session.sh` in
+/// the folder, else the file named by `session_start` in the folder's
+/// `.tinyhand/config.json` (resolved against that config's directory).
+fn project_script_in_folder(folder: &Path) -> Option<PathBuf> {
+    let default = folder.join(".tinyhand/session.sh");
+    if default.is_file() {
+        return Some(default);
+    }
+    let proj_config = folder.join(".tinyhand/config.json");
+    if proj_config.is_file() {
+        if let Ok(cfg) = Config::load_from(&proj_config) {
+            if let Some(p) = cfg.session_start_path() {
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The session's project script and its folder, if any.
+pub fn project_script(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    let folder = project_folder(cwd);
+    let script = project_script_in_folder(&folder)?;
+    Some((folder, script))
+}
+
+// -- folder trust ------------------------------------------------------------
+
+/// The user config path (`~/.config/tinyhand/config.json`), where the
+/// `trusted_folders` map lives. The key is honoured nowhere else.
+fn user_config_path() -> Option<PathBuf> {
+    home_dir().map(|h| h.join(".config/tinyhand/config.json"))
+}
+
+/// The `trusted_folders` map from the user config: a folder path mapped to
+/// the SHA-256 (hex) of the project script that was trusted. A missing file
+/// or key gives an empty map.
+fn trusted_folders() -> std::collections::BTreeMap<String, String> {
+    let Some(path) = user_config_path() else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return std::collections::BTreeMap::new();
+    };
+    v.get("trusted_folders")
+        .and_then(Value::as_object)
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write (hash = Some) or remove (hash = None) one `trusted_folders` entry
+/// in the user config, keeping every other key. Creates the file (and its
+/// folder) when missing.
+fn set_trusted_folder(folder: &str, hash: Option<&str>) -> Result<(), String> {
+    let path =
+        user_config_path().ok_or_else(|| "HOME is not set; cannot store folder trust".to_string())?;
+    let mut obj: Value = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("invalid config {}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    if !obj.is_object() {
+        return Err(format!("config {} is not a JSON object", path.display()));
+    }
+    let map = obj.as_object_mut().unwrap();
+    let entry = map
+        .entry("trusted_folders".to_string())
+        .or_insert_with(|| json!({}));
+    if !entry.is_object() {
+        return Err(format!("trusted_folders in {} is not a JSON object", path.display()));
+    }
+    match hash {
+        Some(h) => entry.as_object_mut().unwrap().insert(folder.to_string(), json!(h)),
+        None => entry.as_object_mut().unwrap().remove(folder),
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// The trust state of the project script `script` in `folder`, with the
+/// script's current SHA-256 (hex) when it could be read. The folder is
+/// trusted only when it is listed in the user config's `trusted_folders`
+/// with exactly this hash.
+pub enum ProjectTrust {
+    /// Listed, and the hash matches.
+    Trusted,
+    /// The folder is not listed.
+    Untrusted,
+    /// Listed, but the script changed since it was trusted.
+    Changed,
+}
+
+pub fn project_trust(script: &Path, folder: &Path) -> (ProjectTrust, Option<String>) {
+    let hash = match sha256_hex_file(script) {
+        Ok(h) => h,
+        Err(_) => return (ProjectTrust::Untrusted, None),
+    };
+    let folder_str = folder.to_string_lossy().to_string();
+    match trusted_folders().get(&folder_str) {
+        None => (ProjectTrust::Untrusted, Some(hash)),
+        Some(h) if *h == hash => (ProjectTrust::Trusted, Some(hash)),
+        Some(_) => (ProjectTrust::Changed, Some(hash)),
+    }
+}
+
+/// One line on stderr naming an untrusted or changed project script, why,
+/// and how to allow it.
+fn skip_line(script: &Path, folder: &Path, state: &ProjectTrust) {
+    let reason = match state {
+        ProjectTrust::Changed => "the script changed since it was trusted",
+        _ => "the folder is not trusted",
+    };
+    eprintln!(
+        "tinyhand: skipping the project session script {}: {reason}; allow it with: tinyhand --trust {}",
+        script.display(),
+        folder.display()
+    );
+}
+
+/// Ask (on a terminal) whether to trust and run an untrusted or changed
+/// project session script in `cwd`'s folder. Does nothing when there is no
+/// project script or it is already trusted. `ask` is the prompt seam: it is
+/// shown the script path and hash and returns whether to trust and run (the
+/// CLI passes a closure that reads y/N from a terminal; tests pass a stub).
+/// On yes the trust is saved. The CLI calls this only when stdin is a
+/// terminal; ACP never calls it.
+pub fn prompt_project_script_trust(cwd: &Path, ask: &mut dyn FnMut(&Path, &str) -> bool) {
+    let Some((folder, script)) = project_script(cwd) else {
+        return;
+    };
+    let (state, hash) = project_trust(&script, &folder);
+    let Some(hash) = hash else { return };
+    match state {
+        ProjectTrust::Trusted => {}
+        ProjectTrust::Untrusted | ProjectTrust::Changed => {
+            if ask(&script, &hash) {
+                if let Err(e) = set_trusted_folder(&folder.to_string_lossy(), Some(&hash)) {
+                    eprintln!("tinyhand: cannot save the folder trust: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// `tinyhand --trust [path]`: trust the project script in `path`'s folder
+/// (the cwd's folder when no path). Returns the folder, script and hash. An
+/// error when the folder has no project script.
+pub fn trust_add(path: &Path) -> Result<(PathBuf, PathBuf, String), String> {
+    let folder = project_folder(path);
+    let script = project_script_in_folder(&folder)
+        .ok_or_else(|| format!("no project session script in {}", folder.display()))?;
+    let hash =
+        sha256_hex_file(&script).map_err(|e| format!("cannot hash {}: {e}", script.display()))?;
+    set_trusted_folder(&folder.to_string_lossy(), Some(&hash))?;
+    Ok((folder, script, hash))
+}
+
+/// `tinyhand --untrust [path]`: remove the trust entry for `path`'s folder.
+/// Returns whether an entry was removed.
+pub fn trust_remove(path: &Path) -> Result<bool, String> {
+    let folder = project_folder(path);
+    let folder_str = folder.to_string_lossy().to_string();
+    let existed = trusted_folders().contains_key(&folder_str);
+    set_trusted_folder(&folder_str, None)?;
+    Ok(existed)
+}
+
+/// Run the session-start scripts for a session starting now: the user's own
+/// script, then — when its folder is trusted and the hash matches — the
+/// project script. Both run `bash <path>` by argv (no value ever enters a
+/// command string) in the session's cwd, stdin from /dev/null, outside the
+/// sandbox, in their own process group, with the `session_start_timeout_s`
+/// timeout that kills the whole tree. The session dir and an empty
+/// `session.env` exist before the first script, and the project script
+/// appends to the same `session.env`. Each script's stdout becomes text (cut
+/// at 40,000 characters, then the newline rule) and together they are the
+/// `{session_start}` text; each script's stderr goes to tinyhand's stderr. A
+/// non-zero exit, the timeout, or a script that cannot be started fails the
+/// session start. An untrusted or changed project script is skipped with one
+/// line on stderr. Returns the combined text.
 pub fn run_session_start(
     config: &Config,
     cwd: &Path,
@@ -506,41 +795,72 @@ pub fn run_session_start(
     mcp_servers: &str,
     model_id: &str,
 ) -> Result<String, String> {
-    run_session_start_with_timeout(config, cwd, session_path, mode, client, mcp_servers, model_id, SESSION_START_TIMEOUT_S)
+    let timeout_s = config
+        .session_start_timeout_s
+        .unwrap_or(DEFAULT_SESSION_START_TIMEOUT_S);
+    let user_script = session_start_script(config);
+    let project = project_script(cwd);
+    let project_runs = match &project {
+        Some((folder, script)) => match project_trust(script, folder) {
+            (ProjectTrust::Trusted, _) => true,
+            (state, _) => {
+                skip_line(script, folder, &state);
+                false
+            }
+        },
+        None => false,
+    };
+    if user_script.is_none() && !project_runs {
+        return Ok(String::new());
+    }
+    let dir = session_dir(session_path);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let env_file = dir.join("session.env");
+    std::fs::write(&env_file, "").map_err(|e| format!("cannot create {}: {e}", env_file.display()))?;
+    let mut combined = String::new();
+    if let Some(script) = user_script {
+        let text = run_one_session_start_script(
+            &script, cwd, &dir, mode, client, mcp_servers, model_id, timeout_s,
+        )?;
+        combined.push_str(&text);
+    }
+    if project_runs {
+        let (_, script) = project.unwrap();
+        let text = run_one_session_start_script(
+            &script, cwd, &dir, mode, client, mcp_servers, model_id, timeout_s,
+        )?;
+        combined.push_str(&text);
+    }
+    Ok(combined)
 }
 
-/// The runner with the timeout as a parameter: the test-only seam, so a
-/// test never waits the full 30 seconds.
-fn run_session_start_with_timeout(
-    config: &Config,
+/// Run one session-start script and return its stdout as text (cut at 40,000
+/// characters on a char boundary, then the newline rule). The session dir and
+/// an empty `session.env` must already exist.
+fn run_one_session_start_script(
+    script: &Path,
     cwd: &Path,
-    session_path: &Path,
+    dir: &Path,
     mode: &str,
     client: &str,
     mcp_servers: &str,
     model_id: &str,
     timeout_s: u64,
 ) -> Result<String, String> {
-    let Some(script) = session_start_script(config) else {
-        return Ok(String::new());
-    };
-    let dir = session_dir(session_path);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let env_file = dir.join("session.env");
-    std::fs::write(&env_file, "").map_err(|e| format!("cannot create {}: {e}", env_file.display()))?;
     // stdout and stderr go to files, never pipes: a background process the
     // script leaves behind cannot block the reads, as with bash output.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let out_file = std::env::temp_dir().join(format!("tinyhand-session-start-{nanos:x}-{:x}-out", std::process::id()));
     let err_file = std::env::temp_dir().join(format!("tinyhand-session-start-{nanos:x}-{:x}-err", std::process::id()));
     let mut cmd = Command::new("bash");
-    cmd.arg(&script)
+    cmd.arg(script)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(std::fs::File::create(&out_file).map_err(|e| format!("cannot create {}: {e}", out_file.display()))?))
         .stderr(Stdio::from(std::fs::File::create(&err_file).map_err(|e| format!("cannot create {}: {e}", err_file.display()))?));
     cmd.env("TINYHAND_CWD", cwd)
-        .env("TINYHAND_SESSION_DIR", &dir)
+        .env("TINYHAND_SESSION_DIR", dir)
         .env("TINYHAND_MODE", mode)
         .env("TINYHAND_CLIENT", client)
         .env("TINYHAND_MODEL", model_id)
@@ -620,11 +940,12 @@ fn run_session_start_with_timeout(
     Ok(session_start_text(&stdout))
 }
 
-/// The script's stdout as `{session_start}` text: verbatim, with "\n"
-/// added when it does not end in one; "" when it is empty or only
-/// whitespace.
+/// The script's stdout as `{session_start}` text: cut at 40,000 characters
+/// (on a char boundary) with the truncation marker, then "\n" added when it
+/// does not end in one; "" when it is empty or only whitespace.
 fn session_start_text(stdout: &[u8]) -> String {
     let text = String::from_utf8_lossy(stdout).into_owned();
+    let text = cap_session_start_text(text);
     if text.trim().is_empty() {
         return String::new();
     }
@@ -633,6 +954,20 @@ fn session_start_text(stdout: &[u8]) -> String {
     } else {
         format!("{text}\n")
     }
+}
+
+/// Cut `text` at 40,000 characters (on a char boundary) with the truncation
+/// marker appended.
+fn cap_session_start_text(text: String) -> String {
+    if text.chars().count() <= SESSION_START_TEXT_MAX_CHARS {
+        return text;
+    }
+    let cut = text
+        .char_indices()
+        .nth(SESSION_START_TEXT_MAX_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    format!("{}\n…[truncated at 40,000 characters]", &text[..cut])
 }
 
 /// The end of a script's stderr for an error message: the last 2,000
@@ -3061,10 +3396,15 @@ mod tests {
         with_clean_env(None, |_| {
             let dir = temp_dir("start-timeout");
             std::fs::write(dir.join("script.sh"), "#!/bin/bash\nsleep 30\n").unwrap();
-            let config = script_config(&dir);
+            // The `session_start_timeout_s` key, set short so the test never
+            // waits the default.
+            assert_eq!(DEFAULT_SESSION_START_TIMEOUT_S, 10);
+            let config = Config {
+                session_start_timeout_s: Some(1),
+                ..script_config(&dir)
+            };
             let start = std::time::Instant::now();
-            // The test-only seam: a short timeout, never the full 30 s.
-            let err = run_session_start_with_timeout(&config, &dir, &dir.join("s.jsonl"), "cli", "", "[]", "m", 1).unwrap_err();
+            let err = run_session_start(&config, &dir, &dir.join("s.jsonl"), "cli", "", "[]", "m").unwrap_err();
             assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
             assert!(err.contains(&dir.join("script.sh").display().to_string()), "{err}");
             assert!(err.contains("timed out"), "{err}");
@@ -3093,6 +3433,122 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_file(&sentinel);
         });
+    }
+
+    #[test]
+    fn sha256_matches_the_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn trusted_project_script_runs_after_the_users() {
+        with_clean_env(None, |home| {
+            let dir = temp_dir("proj-after-user");
+            // The user's script, named by the config's session_start.
+            std::fs::write(
+                dir.join("script.sh"),
+                "#!/bin/bash\necho \"USER_VAR=u\" >> \"$TINYHAND_ENV_FILE\"\nprintf 'user-text'",
+            )
+            .unwrap();
+            // The project script in the folder.
+            std::fs::create_dir_all(dir.join(".tinyhand")).unwrap();
+            std::fs::write(
+                dir.join(".tinyhand/session.sh"),
+                "#!/bin/bash\necho \"PROJ_VAR=p\" >> \"$TINYHAND_ENV_FILE\"\nprintf 'project-text'",
+            )
+            .unwrap();
+            // Trust the folder with the project script's current hash.
+            let folder = project_folder(&dir);
+            let hash = sha256_hex_file(&dir.join(".tinyhand/session.sh")).unwrap();
+            let cfg_path = home.join(".config/tinyhand/config.json");
+            std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &cfg_path,
+                json!({ "trusted_folders": { folder.to_string_lossy(): hash } }).to_string(),
+            )
+            .unwrap();
+            let config = script_config(&dir);
+            let session = dir.join("s.jsonl");
+            let text = run_session_start(&config, &dir, &session, "cli", "", "[]", "m").unwrap();
+            // The texts are in order: the user's first, the project's after.
+            assert_eq!(text, "user-text\nproject-text\n");
+            // Both scripts' variables are appended to the same session.env.
+            let env = read_session_env(&session.with_extension("")).unwrap();
+            assert!(env.contains(&("USER_VAR".to_string(), "u".to_string())), "{env:?}");
+            assert!(env.contains(&("PROJ_VAR".to_string(), "p".to_string())), "{env:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn prompt_seam_yes_saves_and_runs_no_skips() {
+        with_clean_env(None, |_home| {
+            // Yes: the seam is shown the script and hash, returns true, the
+            // trust is saved, and the project script runs at the session start.
+            let dir = temp_dir("seam-yes");
+            std::fs::create_dir_all(dir.join(".tinyhand")).unwrap();
+            std::fs::write(dir.join(".tinyhand/session.sh"), "#!/bin/bash\nprintf 'proj-yes'").unwrap();
+            let folder = project_folder(&dir);
+            let hash = sha256_hex_file(&dir.join(".tinyhand/session.sh")).unwrap();
+            let mut seen = None;
+            prompt_project_script_trust(&dir, &mut |script, h| {
+                seen = Some((script.to_path_buf(), h.to_string()));
+                true
+            });
+            assert_eq!(seen, Some((dir.join(".tinyhand/session.sh"), hash.clone())));
+            assert_eq!(
+                trusted_folders().get(&folder.to_string_lossy().to_string()),
+                Some(&hash)
+            );
+            let session = dir.join("s.jsonl");
+            let text = run_session_start(&Config::default(), &dir, &session, "cli", "", "[]", "m").unwrap();
+            assert_eq!(text, "proj-yes\n");
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // No: the seam is asked, returns false, nothing is saved, and the
+            // project script is skipped at the session start.
+            let dir2 = temp_dir("seam-no");
+            std::fs::create_dir_all(dir2.join(".tinyhand")).unwrap();
+            std::fs::write(dir2.join(".tinyhand/session.sh"), "#!/bin/bash\nprintf 'proj-no'").unwrap();
+            let mut asked = false;
+            prompt_project_script_trust(&dir2, &mut |_s, _h| {
+                asked = true;
+                false
+            });
+            assert!(asked);
+            let folder2 = project_folder(&dir2);
+            assert!(!trusted_folders().contains_key(&folder2.to_string_lossy().to_string()));
+            let session2 = dir2.join("s.jsonl");
+            let text2 = run_session_start(&Config::default(), &dir2, &session2, "cli", "", "[]", "m").unwrap();
+            assert_eq!(text2, "");
+            let _ = std::fs::remove_dir_all(&dir2);
+        });
+    }
+
+    #[test]
+    fn session_start_text_is_cut_at_40000_chars_on_a_char_boundary() {
+        // 39,999 'a's, then a 3-byte character straddling the 40,000-character
+        // cut, then more: a byte-based cut would land mid-character and panic.
+        let mut s = "a".repeat(39_999);
+        s.push('世');
+        s.push_str(&"b".repeat(20));
+        assert!(s.chars().count() > 40_000);
+        let capped = cap_session_start_text(s);
+        assert!(capped.starts_with(&format!("{}世", "a".repeat(39_999))), "{capped}");
+        assert!(capped.ends_with("\n…[truncated at 40,000 characters]"), "{capped}");
+        // Under the cap, the text passes through untouched.
+        assert_eq!(cap_session_start_text("short".to_string()), "short");
     }
 
     #[test]
