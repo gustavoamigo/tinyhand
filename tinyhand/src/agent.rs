@@ -2009,6 +2009,18 @@ pub fn compaction_prompt(items: &[Message], previous: &str, split: bool) -> Stri
     result
 }
 
+/// The context block at the start of `text`: from its start through the
+/// first `</context>`, only when `text` starts with `<context>`. Returns
+/// (block, rest). `None` when `text` does not start with `<context>` or has
+/// no closing tag.
+fn context_block_at_start(text: &str) -> Option<(String, String)> {
+    if !text.starts_with("<context>") {
+        return None;
+    }
+    let end = text.find("</context>")? + "</context>".len();
+    Some((text[..end].to_string(), text[end..].to_string()))
+}
+
 pub struct Prepared {
     pub previous: String,
     pub history: Vec<Message>,
@@ -2687,7 +2699,34 @@ impl Agent {
     fn compact(&self, messages: &[Message]) -> Option<Vec<Message>> {
         let (system, items) = messages.split_first()?;
         let keep_recent = self.config.compaction.as_ref().and_then(|c| c.keep_recent_tokens).unwrap_or(20000);
-        let prepared = prepare(items, keep_recent as usize)?;
+        let keep_context = self.config.compaction.as_ref().and_then(|c| c.keep_context).unwrap_or(true);
+        // The context block: the first user message's text from its start
+        // through the first </context>, only when that message starts with
+        // <context>. It is kept out of the summary request and carried into
+        // the new head message, so the model keeps its instructions across a
+        // compaction. Without such a block, nothing changes.
+        let (context_block, work_items) = if keep_context {
+            match items.first() {
+                Some(m) if m.role == "user" => match context_block_at_start(&m.text()) {
+                    Some((block, rest)) => {
+                        // The working first message: the block removed, and the
+                        // "\n\n" separator the head message carries removed, so
+                        // a previous summary after the block is recognised.
+                        let working = rest.strip_prefix("\n\n").unwrap_or(&rest);
+                        let mut work = items.to_vec();
+                        let mut fm = work[0].clone();
+                        fm.content = Some(Content::Text(working.to_string()));
+                        work[0] = fm;
+                        (Some(block), work)
+                    }
+                    None => (None, items.to_vec()),
+                },
+                _ => (None, items.to_vec()),
+            }
+        } else {
+            (None, items.to_vec())
+        };
+        let prepared = prepare(&work_items, keep_recent as usize)?;
         // Summarize the older part; the retained messages stay verbatim.
         let mut parts: Vec<String> = Vec::new();
         let tasks: Vec<(Vec<Message>, String, bool)> = vec![
@@ -2731,7 +2770,13 @@ impl Agent {
         if summary.is_empty() {
             return None;
         }
-        let head = Message::user(format!("{COMPACT_PREFIX}{summary}{COMPACT_SUFFIX}"));
+        // The head message: the context block (when kept), then "\n\n", then
+        // the prefix, the summary and the suffix. No other text is added.
+        let head_text = match &context_block {
+            Some(block) => format!("{block}\n\n{COMPACT_PREFIX}{summary}{COMPACT_SUFFIX}"),
+            None => format!("{COMPACT_PREFIX}{summary}{COMPACT_SUFFIX}"),
+        };
+        let head = Message::user(head_text);
         let mut replacement = vec![system.clone(), head.clone()];
         replacement.extend(prepared.kept.iter().cloned());
         if estimate(&serde_json::to_value(&replacement[1..]).unwrap())

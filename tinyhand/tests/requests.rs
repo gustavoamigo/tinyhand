@@ -334,7 +334,7 @@ fn compaction_triggers_and_the_next_request_starts_with_the_summary() {
         text_response("all done"),
     ]);
     let mut cfg = mock.config_json();
-    cfg["compaction"] = json!({ "threshold_tokens": 50, "keep_recent_tokens": 10 });
+    cfg["compaction"] = json!({ "threshold_tokens": 50, "keep_recent_tokens": 10, "keep_context": false });
     let config = write_config(&dir, &cfg);
     let out = run_cli(&dir, &config, &["do the task"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

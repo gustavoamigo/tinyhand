@@ -66,6 +66,12 @@ pub struct CompactionConfig {
     /// both.
     #[serde(default)]
     pub estimate: Option<String>,
+    /// Keep the first user message's `<context>` block (environment,
+    /// instructions, session-start text) across a compaction: the block is
+    /// carried into the new head message and left out of the summary request.
+    /// On by default; `false` folds the block into the summary as before.
+    #[serde(default)]
+    pub keep_context: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

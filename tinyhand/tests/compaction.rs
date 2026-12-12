@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 
 use common::{bash_response, text_response, write_config};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const COMPACT_SYSTEM: &str = include_str!("../prompts/compaction/system.md");
 const COMPACT_PREFIX: &str = include_str!("../prompts/compaction/prefix.md");
@@ -59,7 +59,7 @@ fn reported_usage_above_the_threshold_triggers_compaction() {
         text_response("all done"),
     ]);
     let mut cfg = mock.config_json();
-    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10, "keep_context": false });
     let config = write_config(&dir, &cfg);
     let out = run_cli(&dir, &config, &["do the task"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -187,7 +187,7 @@ fn a_context_overflow_compacts_and_retries_once() {
         text_response("all done").into(),
     ]);
     let mut cfg = mock.config_json();
-    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10, "keep_context": false });
     let config = write_config(&dir, &cfg);
     let out = run_cli(&dir, &config, &["do the task"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -228,7 +228,7 @@ fn a_second_overflow_returns_the_original_error() {
         },
     ]);
     let mut cfg = mock.config_json();
-    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10, "keep_context": false });
     let config = write_config(&dir, &cfg);
     let out = run_cli(&dir, &config, &["do the task"]);
     assert!(!out.status.success());
@@ -255,7 +255,7 @@ fn anthropic_usage_fields_are_summed() {
     ]);
     let mut cfg = mock.config_json();
     cfg["providers"]["mock"]["wire"] = json!("anthropic");
-    cfg["compaction"] = json!({ "threshold_tokens": 5_000, "keep_recent_tokens": 10 });
+    cfg["compaction"] = json!({ "threshold_tokens": 5_000, "keep_recent_tokens": 10, "keep_context": false });
     let config = write_config(&dir, &cfg);
     let out = run_cli(&dir, &config, &["do the task"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -276,6 +276,185 @@ fn anthropic_usage_fields_are_summed() {
     assert!(
         msgs[0]["content"].as_str().unwrap().starts_with(COMPACT_PREFIX),
         "{msgs:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn head_message_keeps_the_context_block() {
+    // After a compaction the head message starts with the exact original
+    // <context> block, then "\n\n", then the prefix.
+    let dir = tmpdir("keep-head");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        text_response("The user asked for a task; early progress: none."),
+        text_response("all done"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let task = "do the task. ".repeat(30);
+    let out = run_cli(&dir, &config, &[task.as_str()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let session = session_file(&dir);
+    let msgs = common::read_jsonl(&session);
+    // The head message is the first user message after the system message.
+    let head = msgs.iter().find(|m| m["role"] == "user").expect("head user message");
+    let head_text = head["content"].as_str().unwrap();
+    // The archived original first user message holds the original block.
+    let archive: Value = serde_json::from_str(
+        &std::fs::read_to_string(session.with_extension("").join("compaction-0001.json")).unwrap(),
+    )
+    .unwrap();
+    let orig_first = archive.as_array().unwrap().iter().find(|m| m["role"] == "user").expect("original user message");
+    let orig_text = orig_first["content"].as_str().unwrap();
+    let end = orig_text.find("</context>").expect("context block") + "</context>".len();
+    let orig_block = &orig_text[..end];
+    assert!(
+        head_text.starts_with(&format!("{orig_block}\n\n{COMPACT_PREFIX}")),
+        "head: {head_text}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn summary_request_does_not_contain_the_context_block() {
+    // The context block is not sent to the summary request; the task that
+    // follows the block is kept.
+    let dir = tmpdir("keep-summary-req");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        text_response("The user asked for a task; early progress: none."),
+        text_response("all done"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let task = "do the task. ".repeat(30);
+    let out = run_cli(&dir, &config, &[task.as_str()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let reqs = mock.requests();
+    let summary = reqs
+        .iter()
+        .find(|r| r["messages"][0]["content"] == COMPACT_SYSTEM)
+        .expect("summary request");
+    let content = summary["messages"][1]["content"].as_str().unwrap();
+    assert!(!content.contains("<context>"), "summary request: {content}");
+    assert!(content.contains("do the task"), "summary request: {content}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn second_compaction_keeps_the_block_and_passes_the_previous_summary() {
+    // A later compaction finds the block at the start of the head message,
+    // keeps it, and still recognises the previous summary after it.
+    let dir = tmpdir("keep-second");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        text_response("SUMMARY_ONE"),
+        common::bash_response_with_usage("c2", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        text_response("SUMMARY_TWO"),
+        text_response("early progress"),
+        text_response("all done"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let task = "do the task. ".repeat(30);
+    let out = run_cli(&dir, &config, &[task.as_str()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let reqs = mock.requests();
+    let summaries: Vec<&Value> = reqs
+        .iter()
+        .filter(|r| r["messages"][0]["content"] == COMPACT_SYSTEM)
+        .collect();
+    assert_eq!(summaries.len(), 3, "a second compaction must run: {reqs:?}");
+    // The second summary request passes the first summary on.
+    assert!(
+        summaries[1]["messages"][1]["content"].as_str().unwrap().contains("SUMMARY_ONE"),
+        "second summary request: {}",
+        summaries[1]["messages"][1]["content"]
+    );
+
+    // The final head message still starts with the context block and carries
+    // the second summary.
+    let session = session_file(&dir);
+    let msgs = common::read_jsonl(&session);
+    let head = msgs.iter().find(|m| m["role"] == "user").expect("head user message");
+    let head_text = head["content"].as_str().unwrap();
+    assert!(head_text.starts_with("<context>"), "head: {head_text}");
+    assert!(
+        head_text.contains(&format!("</context>\n\n{COMPACT_PREFIX}")),
+        "head: {head_text}"
+    );
+    assert!(head_text.contains("SUMMARY_TWO"), "head: {head_text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn first_message_without_context_is_compacted_as_today() {
+    // A first message without a <context> block (an environment_file template
+    // without one, as the benchmark rig uses) is compacted exactly as today.
+    let dir = tmpdir("no-context-block");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        text_response("The user asked for a task; early progress: none."),
+        text_response("all done"),
+    ]);
+    let template = "<environment>\ncwd: /app\n</environment>\n\n{task}\n";
+    std::fs::write(dir.join("env.md"), template).unwrap();
+    let mut cfg = mock.config_json();
+    cfg["environment_file"] = json!("env.md");
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let task = "do the task. ".repeat(30);
+    let out = run_cli(&dir, &config, &[task.as_str()]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let session = session_file(&dir);
+    let msgs = common::read_jsonl(&session);
+    let head = msgs.iter().find(|m| m["role"] == "user").expect("head user message");
+    let head_text = head["content"].as_str().unwrap();
+    // No block to keep: the head is exactly today's prefix + summary + suffix.
+    assert!(head_text.starts_with(COMPACT_PREFIX), "head: {head_text}");
+    assert!(!head_text.contains("<context>"), "head: {head_text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keep_context_false_is_today_behaviour() {
+    // keep_context false folds the block into the summary as before: the head
+    // is today's format and the block is sent to the summary request.
+    let dir = tmpdir("keep-false");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        text_response("The user asked for a task; early progress: none."),
+        text_response("all done"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10, "keep_context": false });
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let session = session_file(&dir);
+    let msgs = common::read_jsonl(&session);
+    let head = msgs.iter().find(|m| m["role"] == "user").expect("head user message");
+    let head_text = head["content"].as_str().unwrap();
+    assert!(head_text.starts_with(COMPACT_PREFIX), "head: {head_text}");
+    // The block was sent to the summary request, as today.
+    let reqs = mock.requests();
+    let summary = reqs
+        .iter()
+        .find(|r| r["messages"][0]["content"] == COMPACT_SYSTEM)
+        .expect("summary request");
+    assert!(
+        summary["messages"][1]["content"].as_str().unwrap().contains("<context>"),
+        "summary request: {}",
+        summary["messages"][1]["content"]
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

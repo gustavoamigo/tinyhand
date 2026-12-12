@@ -203,6 +203,7 @@ environment variables named by `api_key_env`.
 | `compaction.reserve_tokens` | `16384` | Window head-room kept for the reply |
 | `compaction.keep_recent_tokens` | `20000` | Newest tokens kept verbatim through a compaction |
 | `compaction.estimate` | `"usage"` | `"usage"` measures with the provider-reported prompt sizes; `"chars"` is the pure character estimate (§10) |
+| `compaction.keep_context` | `true` | Keep the first message's leading `<context>` block across a compaction (§10) |
 
 Relative config paths (`system_prompt_file`, `environment_file`,
 `session_start`) resolve against the config file's directory; absolute
@@ -489,6 +490,8 @@ size passes the limit.
    smaller than what it replaces.
 4. The original messages are archived to `<session dir>/compaction-NNNN.json`
    and the transcript is rewritten (§11).
+
+**The context block.** The first user message opens with a `<context>` block when there is one: the environment, the instructions, and the session-start text. `compaction.keep_context` (default true) carries that block through a compaction instead of letting the summary absorb it. The block is the message's text from its start through the first `</context>`; it is lifted out before the conversation is serialized, so the summary request never sees it (the task after the block is still summarized), and the replacement's first message is the block, a blank line, and the summary wrapped in the prefix/suffix markers — no other text added. A later compaction finds the block at the start of that message, keeps it the same way, and still recognises the summary after it. A first message that does not open with `<context>` — a benchmark rig's `environment_file`, for instance — has no block and is compacted exactly as before. `compaction.keep_context: false` folds the block into the summary like any other text, the behaviour from before the setting.
 
 ### Overflow recovery
 
