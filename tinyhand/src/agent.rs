@@ -703,11 +703,17 @@ pub fn project_trust(script: &Path, folder: &Path) -> (ProjectTrust, Option<Stri
         Ok(h) => h,
         Err(_) => return (ProjectTrust::Untrusted, None),
     };
-    let folder_str = folder.to_string_lossy().to_string();
-    match trusted_folders().get(&folder_str) {
-        None => (ProjectTrust::Untrusted, Some(hash)),
-        Some(h) if *h == hash => (ProjectTrust::Trusted, Some(hash)),
-        Some(_) => (ProjectTrust::Changed, Some(hash)),
+    let state = trust_state(folder, &hash);
+    (state, Some(hash))
+}
+
+/// The trust state of `folder` for a project script whose bytes hash to
+/// `hash`: trusted only when the folder is listed with exactly this hash.
+fn trust_state(folder: &Path, hash: &str) -> ProjectTrust {
+    match trusted_folders().get(&folder.to_string_lossy().to_string()) {
+        None => ProjectTrust::Untrusted,
+        Some(h) if h == hash => ProjectTrust::Trusted,
+        Some(_) => ProjectTrust::Changed,
     }
 }
 
@@ -775,17 +781,22 @@ pub fn trust_remove(path: &Path) -> Result<bool, String> {
 
 /// Run the session-start scripts for a session starting now: the user's own
 /// script, then — when its folder is trusted and the hash matches — the
-/// project script. Both run `bash <path>` by argv (no value ever enters a
-/// command string) in the session's cwd, stdin from /dev/null, outside the
-/// sandbox, in their own process group, with the `session_start_timeout_s`
-/// timeout that kills the whole tree. The session dir and an empty
-/// `session.env` exist before the first script, and the project script
-/// appends to the same `session.env`. Each script's stdout becomes text (cut
-/// at 40,000 characters, then the newline rule) and together they are the
-/// `{session_start}` text; each script's stderr goes to tinyhand's stderr. A
-/// non-zero exit, the timeout, or a script that cannot be started fails the
-/// session start. An untrusted or changed project script is skipped with one
-/// line on stderr. Returns the combined text.
+/// project script. Each script is read once into memory; the project script's
+/// bytes are hashed for the trust check, and both scripts run from a copy of
+/// those bytes in the session folder (`session-start-user.sh` /
+/// `session-start-project.sh`, mode 0700), so the bytes that run are exactly
+/// the bytes that were checked — a later swap of the script file cannot change
+/// them. Each copy runs `bash <copy>` by argv (no value ever enters a command
+/// string) in the session's cwd, stdin from /dev/null, outside the sandbox, in
+/// its own process group, with the `session_start_timeout_s` timeout that
+/// kills the whole tree. The session dir and an empty `session.env` exist
+/// before the first script, and the project script appends to the same
+/// `session.env`. Each script's stdout becomes text (cut at 40,000 characters,
+/// then the newline rule) and together they are the `{session_start}` text;
+/// each script's stderr goes to tinyhand's stderr. A non-zero exit, the
+/// timeout, or a script that cannot be started fails the session start. An
+/// untrusted or changed project script is skipped with one line on stderr.
+/// Returns the combined text.
 pub fn run_session_start(
     config: &Config,
     cwd: &Path,
@@ -795,22 +806,62 @@ pub fn run_session_start(
     mcp_servers: &str,
     model_id: &str,
 ) -> Result<String, String> {
+    run_session_start_with_seam(
+        config, cwd, session_path, mode, client, mcp_servers, model_id, &no_seam,
+    )
+}
+
+fn no_seam() {}
+
+/// The session-start scripts themselves. `seam` is a test hook invoked after
+/// the project script's trust check and before the scripts run; production
+/// passes a no-op (see `run_session_start`).
+fn run_session_start_with_seam(
+    config: &Config,
+    cwd: &Path,
+    session_path: &Path,
+    mode: &str,
+    client: &str,
+    mcp_servers: &str,
+    model_id: &str,
+    seam: &dyn Fn(),
+) -> Result<String, String> {
     let timeout_s = config
         .session_start_timeout_s
         .unwrap_or(DEFAULT_SESSION_START_TIMEOUT_S);
     let user_script = session_start_script(config);
     let project = project_script(cwd);
-    let project_runs = match &project {
-        Some((folder, script)) => match project_trust(script, folder) {
-            (ProjectTrust::Trusted, _) => true,
-            (state, _) => {
-                skip_line(script, folder, &state);
-                false
+    // The user script's bytes, read once.
+    let user_bytes = match &user_script {
+        Some(p) => Some(
+            std::fs::read(p)
+                .map_err(|e| format!("cannot read the session start script {}: {e}", p.display()))?,
+        ),
+        None => None,
+    };
+    // The project script's bytes, read once: hashed for the trust check, and
+    // kept to run, so the bytes that run are exactly the bytes checked. An
+    // unreadable script is skipped as untrusted, as before.
+    let project_run: Option<(PathBuf, Vec<u8>)> = match &project {
+        Some((folder, script)) => match std::fs::read(script) {
+            Ok(bytes) => match trust_state(folder, &sha256_hex(&bytes)) {
+                ProjectTrust::Trusted => Some((script.clone(), bytes)),
+                state => {
+                    skip_line(script, folder, &state);
+                    None
+                }
+            },
+            Err(_) => {
+                skip_line(script, folder, &ProjectTrust::Untrusted);
+                None
             }
         },
-        None => false,
+        None => None,
     };
-    if user_script.is_none() && !project_runs {
+    // Test seam: the project script file could be replaced here, after its
+    // bytes were read and checked; the copy that runs holds the checked bytes.
+    seam();
+    if user_bytes.is_none() && project_run.is_none() {
         return Ok(String::new());
     }
     let dir = session_dir(session_path);
@@ -818,27 +869,30 @@ pub fn run_session_start(
     let env_file = dir.join("session.env");
     std::fs::write(&env_file, "").map_err(|e| format!("cannot create {}: {e}", env_file.display()))?;
     let mut combined = String::new();
-    if let Some(script) = user_script {
+    if let (Some(script), Some(bytes)) = (user_script.as_ref(), user_bytes.as_ref()) {
         let text = run_one_session_start_script(
-            &script, cwd, &dir, mode, client, mcp_servers, model_id, timeout_s,
+            script, bytes, "session-start-user.sh", cwd, &dir, mode, client, mcp_servers, model_id, timeout_s,
         )?;
         combined.push_str(&text);
     }
-    if project_runs {
-        let (_, script) = project.unwrap();
+    if let Some((script, bytes)) = &project_run {
         let text = run_one_session_start_script(
-            &script, cwd, &dir, mode, client, mcp_servers, model_id, timeout_s,
+            script, bytes, "session-start-project.sh", cwd, &dir, mode, client, mcp_servers, model_id, timeout_s,
         )?;
         combined.push_str(&text);
     }
     Ok(combined)
 }
 
-/// Run one session-start script and return its stdout as text (cut at 40,000
+/// Run one session-start script from a copy of its checked bytes (written to
+/// `dir/copy_name`, mode 0700) and return its stdout as text (cut at 40,000
 /// characters on a char boundary, then the newline rule). The session dir and
-/// an empty `session.env` must already exist.
+/// an empty `session.env` must already exist. `script` is the original path,
+/// named in any error.
 fn run_one_session_start_script(
     script: &Path,
+    bytes: &[u8],
+    copy_name: &str,
     cwd: &Path,
     dir: &Path,
     mode: &str,
@@ -847,6 +901,17 @@ fn run_one_session_start_script(
     model_id: &str,
     timeout_s: u64,
 ) -> Result<String, String> {
+    // Write the checked bytes to a copy in the session folder (mode 0700) and
+    // run that copy, so the bytes that run are exactly the bytes that were
+    // read and checked — a later swap of the script file cannot change them.
+    let copy = dir.join(copy_name);
+    std::fs::write(&copy, bytes).map_err(|e| format!("cannot write {}: {e}", copy.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("cannot set permissions on {}: {e}", copy.display()))?;
+    }
     let env_file = dir.join("session.env");
     // stdout and stderr go to files, never pipes: a background process the
     // script leaves behind cannot block the reads, as with bash output.
@@ -854,7 +919,7 @@ fn run_one_session_start_script(
     let out_file = std::env::temp_dir().join(format!("tinyhand-session-start-{nanos:x}-{:x}-out", std::process::id()));
     let err_file = std::env::temp_dir().join(format!("tinyhand-session-start-{nanos:x}-{:x}-err", std::process::id()));
     let mut cmd = Command::new("bash");
-    cmd.arg(script)
+    cmd.arg(&copy)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::from(std::fs::File::create(&out_file).map_err(|e| format!("cannot create {}: {e}", out_file.display()))?))
@@ -3487,6 +3552,44 @@ mod tests {
             let env = read_session_env(&session.with_extension("")).unwrap();
             assert!(env.contains(&("USER_VAR".to_string(), "u".to_string())), "{env:?}");
             assert!(env.contains(&("PROJ_VAR".to_string(), "p".to_string())), "{env:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn project_script_replaced_after_the_check_still_runs_the_checked_bytes() {
+        with_clean_env(None, |_home| {
+            let dir = temp_dir("race-bytes");
+            std::fs::create_dir_all(dir.join(".tinyhand")).unwrap();
+            let script = dir.join(".tinyhand/session.sh");
+            std::fs::write(&script, "#!/bin/bash\necho CHECKED").unwrap();
+            // Trust the folder with the script's current hash.
+            let folder = project_folder(&dir);
+            let hash = sha256_hex_file(&script).unwrap();
+            set_trusted_folder(&folder.to_string_lossy(), Some(&hash)).unwrap();
+            // The seam replaces the script file after its bytes were read and
+            // checked; the copy that runs must hold the checked bytes, not the
+            // swapped-in file.
+            let replaced = script.clone();
+            let session = dir.join("s.jsonl");
+            let text = run_session_start_with_seam(
+                &Config::default(),
+                &dir,
+                &session,
+                "cli",
+                "",
+                "[]",
+                "m",
+                &move || {
+                    std::fs::write(&replaced, "#!/bin/bash\necho REPLACED").unwrap();
+                },
+            )
+            .unwrap();
+            assert_eq!(text, "CHECKED\n");
+            assert!(!text.contains("REPLACED"));
+            // The copy in the session folder holds the checked bytes.
+            let copy = dir.join("s").join("session-start-project.sh");
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), "#!/bin/bash\necho CHECKED");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

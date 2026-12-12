@@ -510,7 +510,9 @@ again, the run fails with the provider's original error. Recovery respects
   are skipped on load.
 * **Session folder:** `<session stem>/` next to the transcript holds
   `out/<n>.txt` (the full bash outputs, numbered per bash call),
-  `compaction-NNNN.json` archives, and `session.env` (§13).
+  `compaction-NNNN.json` archives, `session.env` (§13), and copies of the
+  session-start scripts that ran (`session-start-user.sh` /
+  `session-start-project.sh`, mode 0700, §13).
 * **Rewrites:** compaction rewrites the whole transcript in place (§10);
   everything else only appends.
 * **Resume:** the CLI resumes with `--session <path>`; ACP with
@@ -602,12 +604,16 @@ before the session starts — the script path and hash, then `Run this folder's
 session script? [y/N]`; `y`/`yes` saves the trust and runs it, anything else
 skips it. With no terminal it never asks, and under ACP it never asks.
 
-**How they run:** each script runs `bash <path>` by argv — no value ever
-enters a command string — in the session's cwd, stdin from `/dev/null`,
-outside the sandbox, in its own process group, with the
-`session_start_timeout_s` timeout (default 10 seconds) that kills the whole
-tree. Their stdout and stderr go to files, never pipes. tinyhand's
-environment plus:
+**How they run:** each script is read once into memory. The project script's
+bytes are hashed for the trust check. Both scripts are written as copies into
+the session folder (`session-start-user.sh` / `session-start-project.sh`, mode
+0700), and it is those copies that run — `bash <copy>` by argv — no value ever
+enters a command string — so the bytes that run are exactly the bytes that were
+checked, and a later swap of the script file cannot change them. The copies run
+in the session's cwd, stdin from `/dev/null`, outside the sandbox, in their own
+process group, with the `session_start_timeout_s` timeout (default 10 seconds)
+that kills the whole tree. Their stdout and stderr go to files, never pipes.
+tinyhand's environment plus:
 
 | Variable | Value |
 | :--------------------- | :---------------------------------------------------------------------------------- |
@@ -637,9 +643,10 @@ environment plus:
   and the first message's `{mcp}` check sees them — a script that sets
   `MCP_CONFIG_PATH` turns the line on. On a CLI resume the env file is read
   again, so a resumed session keeps them; the scripts are not re-run. ACP
-  `session/load` re-runs the scripts with the request's `cwd` and
-  `mcpServers`, rewriting `session.env` from scratch, and discards their text
-  (the first message is already in the history). No names are refused.
+  `session/load` re-runs the scripts — re-reading them, re-checking the trust
+  and re-copying them — with the request's `cwd` and `mcpServers`, rewriting
+  `session.env` from scratch, and discards their text (the first message is
+  already in the history). No names are refused.
 
 A non-zero exit, the timeout, or a script that cannot be started fails the
 session start with an error naming the script and including the end (last
