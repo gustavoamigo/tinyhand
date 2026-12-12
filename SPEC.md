@@ -106,6 +106,7 @@ symbols.
 ```
 tinyhand "<prompt>"                       # single-shot turn
 tinyhand -m <model> "<prompt>"            # pick a configured model alias
+tinyhand --config <path> "<prompt>"       # use this config file for the run (§4)
 tinyhand --session <path> "<prompt>"      # resume or target a context.jsonl
 tinyhand                                 # interactive REPL (stdin loop)
 tinyhand --acp                            # ACP v1 agent over stdin/stdout
@@ -118,6 +119,20 @@ tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
   unresolvable model alias fails the process with `tinyhand: <error>` on
   stderr and exit 1. `-m`/`--model` beats `$TINYHAND_MODEL`, which beats
   `default_model`.
+* **Config file (`--config`):** `--config <path>` names the config file for
+  this run and beats `$TINYHAND_CONFIG`, `./.tinyhand/config.json` and
+  `~/.config/tinyhand/config.json` (§4); tinyhand never falls back to
+  another config when it is given. A relative path resolves against the
+  directory tinyhand was started in; paths inside the file
+  (`system_prompt_file`, `environment_file`, `session_start`) still resolve
+  against the config file's own directory. It works with every mode —
+  single-shot, REPL, `--acp` and resume (`--session`). A missing or
+  unreadable file, or `--config` without a path, fails the process with an
+  error naming the option and the path. The file is the user's choice, like
+  `$TINYHAND_CONFIG`: `session_start` is allowed in it, and
+  `trusted_folders` is still honoured only in
+  `~/.config/tinyhand/config.json`; `--trust`/`--untrust` keep writing only
+  the user config whatever `--config` says.
 * **Session path:** `--session <path>` targets a specific `context.jsonl`;
   otherwise a fresh one is created under `<cwd>/.tinyhand/sessions/` (§11).
   The path is announced on stderr (`tinyhand: session: <path>`) so the
@@ -144,11 +159,25 @@ tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
 
 ## 4. Configuration (`config.rs`)
 
-The first existing config wins, in precedence order:
+`--config <path>` (§3) names the config file for this run and beats every
+candidate below; when it is given, tinyhand never falls back to another
+config. Otherwise the first existing candidate wins, in precedence order:
 
 1. `$TINYHAND_CONFIG` (when set and non-empty)
 2. `./.tinyhand/config.json` (project-local)
 3. `~/.config/tinyhand/config.json` (user-global)
+
+A file named by `--config` is the user's choice, like `$TINYHAND_CONFIG`: it
+is not a project config, so `session_start` is allowed in it, and
+`trusted_folders` is still honoured only in
+`~/.config/tinyhand/config.json`. A relative `--config` path resolves
+against the directory tinyhand was started in; the paths inside the file
+(`system_prompt_file`, `environment_file`, `session_start`) still resolve
+against the config file's own directory. A missing or unreadable file, or
+`--config` without a path, is an error naming the option and the path. It
+works with every mode — single-shot, REPL, `--acp` and resume
+(`--session`); `--trust`/`--untrust` keep writing only the user config
+whatever `--config` says.
 
 When no candidate exists, loading yields an empty config: the CLI then
 fails at model resolution with guidance, and the ACP frontend runs with an

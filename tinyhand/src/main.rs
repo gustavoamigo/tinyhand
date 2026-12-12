@@ -51,7 +51,7 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--acp") {
-        acp::run();
+        acp::run(config_arg(&args));
         return;
     }
 
@@ -89,6 +89,7 @@ fn main() {
     }
 
     // CLI mode.
+    let config_path = config_arg(&args);
     let mut model_alias: Option<String> = None;
     let mut session: Option<PathBuf> = None;
     let mut prompt_parts: Vec<String> = Vec::new();
@@ -97,12 +98,19 @@ fn main() {
         match a.as_str() {
             "-m" | "--model" => model_alias = it.next(),
             "--session" => session = it.next().map(PathBuf::from),
+            // Already read by config_arg; skip it so it is not a prompt word.
+            "--config" => {
+                it.next();
+            }
             other => prompt_parts.push(other.to_string()),
         }
     }
     let prompt = if prompt_parts.is_empty() { None } else { Some(prompt_parts.join(" ")) };
 
-    let cfg = match config::Config::load() {
+    let cfg = match match config_path {
+        Some(p) => config::Config::load_explicit(&p),
+        None => config::Config::load(),
+    } {
         Ok(c) => c,
         Err(e) => {
             eprintln!("tinyhand: {e}");
@@ -173,6 +181,27 @@ fn main() {
             }
         }
     }
+}
+
+/// The `--config <path>` option, shared by every mode that loads a config.
+/// `None` when the option is absent; exits 1 when it is given without a
+/// path. A relative path is used as given, so it resolves against the
+/// directory tinyhand was started in.
+fn config_arg(args: &[String]) -> Option<PathBuf> {
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a != "--config" {
+            continue;
+        }
+        match it.next() {
+            Some(p) => return Some(PathBuf::from(p)),
+            None => {
+                eprintln!("tinyhand: --config needs a path");
+                std::process::exit(1);
+            }
+        }
+    }
+    None
 }
 
 fn model_alias_or_default(agent: &Agent) -> &str {

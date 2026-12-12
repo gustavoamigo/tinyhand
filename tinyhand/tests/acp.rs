@@ -16,13 +16,19 @@ struct AcpClient {
 }
 
 impl AcpClient {
-    fn start(cwd: &std::path::Path, config: &std::path::Path) -> AcpClient {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyhand"))
-            .arg("--acp")
+    /// Spawn `tinyhand --acp` with `extra_args` (e.g. `--config <path>`) and
+    /// an optional `TINYHAND_CONFIG`.
+    fn spawn(cwd: &std::path::Path, extra_args: &[&str], config: Option<&std::path::Path>) -> AcpClient {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tinyhand"));
+        cmd.arg("--acp")
+            .args(extra_args)
             .current_dir(cwd)
-            .env("TINYHAND_CONFIG", config)
             .env("HOME", cwd)
-            .env_remove("TINYHAND_MODEL")
+            .env_remove("TINYHAND_MODEL");
+        if let Some(config) = config {
+            cmd.env("TINYHAND_CONFIG", config);
+        }
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -41,6 +47,10 @@ impl AcpClient {
             }
         });
         AcpClient { child, rx }
+    }
+
+    fn start(cwd: &std::path::Path, config: &std::path::Path) -> AcpClient {
+        Self::spawn(cwd, &[], Some(config))
     }
 
     fn send(&mut self, v: Value) {
@@ -652,5 +662,35 @@ fn elicitation_decline_reaches_model_as_declined() {
         "{}",
         tool_msg["content"]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_flag_selects_the_config_file() {
+    let dir = tmpdir("cfgflag");
+    let mock = common::MockProvider::start(vec![text_response("done")]);
+    // A config whose model id proves it is the one the run uses.
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["id"] = json!("config-flag-model");
+    let config = write_config(&dir, &cfg);
+
+    // --acp --config <config>, with no TINYHAND_CONFIG.
+    let mut client = AcpClient::spawn(&dir, &["--config", config.to_str().unwrap()], None);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "hi" } ] }),
+    );
+    let res = client.await_response(3, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+
+    // The model id from the --config file reached the provider.
+    assert_eq!(mock.requests()[0]["model"], json!("config-flag-model"));
     let _ = std::fs::remove_dir_all(&dir);
 }

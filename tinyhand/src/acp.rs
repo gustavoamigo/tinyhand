@@ -263,8 +263,20 @@ impl Frontend for AcpFrontend {
 // Main loop
 // ---------------------------------------------------------------------------
 
-pub fn run() {
-    let config = Config::load().unwrap_or_default();
+pub fn run(config_path: Option<PathBuf>) {
+    // `--config` names this run's config file: it must load, with no fallback
+    // to any other config. Without it, the usual precedence applies and an
+    // empty config is a valid (if unusable) starting point.
+    let config = match config_path {
+        Some(p) => match Config::load_explicit(&p) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("tinyhand: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => Config::load().unwrap_or_default(),
+    };
     let acp = Arc::new(Acp {
         shared: Arc::new(Mutex::new(Shared {
             config,

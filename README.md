@@ -60,8 +60,9 @@ default); its path is announced on stderr, and sub-agents are just
 ## Configure
 
 The first existing config wins: `$TINYHAND_CONFIG`, `./.tinyhand/config.json`
-(project), `~/.config/tinyhand/config.json` (user-global). Secrets stay in
-environment variables named by `api_key_env`.
+(project), `~/.config/tinyhand/config.json` (user-global). `--config <path>`
+names the file for one run and beats all three. Secrets stay in environment
+variables named by `api_key_env`.
 
 ```json
 {

@@ -1,8 +1,8 @@
 //! Provider/model registry: `config.json` loading with env overrides.
 //!
-//! Precedence: `$TINYHAND_CONFIG` > `./.tinyhand/config.json` >
-//! `~/.config/tinyhand/config.json`. Secrets stay in environment
-//! variables referenced by `api_key_env`.
+//! Precedence: `--config <path>` > `$TINYHAND_CONFIG` >
+//! `./.tinyhand/config.json` > `~/.config/tinyhand/config.json`. Secrets
+//! stay in environment variables referenced by `api_key_env`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -186,6 +186,21 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Load the config file named by `--config`. The file must exist and be
+    /// readable; tinyhand never falls back to any other config. A relative
+    /// path resolves against the directory tinyhand was started in. The file
+    /// is the user's choice, like `$TINYHAND_CONFIG`: it is not a project
+    /// config, so `session_start` is allowed in it and `trusted_folders` is
+    /// simply not honoured here (only `~/.config/tinyhand/config.json` is).
+    pub fn load_explicit(path: &Path) -> Result<Config, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("--config {}: {e}", path.display()))?;
+        let mut cfg: Config = serde_json::from_str(&text)
+            .map_err(|e| format!("--config {}: invalid config: {e}", path.display()))?;
+        cfg.source_path = Some(path.to_path_buf());
+        Ok(cfg)
+    }
+
     /// Resolve a config-relative path (absolute paths pass through).
     fn resolve_config_path(&self, rel: &str) -> PathBuf {
         match &self.source_path {
@@ -356,6 +371,23 @@ mod tests {
         let cfg = Config::load().unwrap();
         assert_eq!(cfg.default_model.as_deref(), Some("sonnet"));
         std::env::remove_var("TINYHAND_CONFIG");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_explicit_reads_the_named_file_and_errors_without_it() {
+        let dir = std::env::temp_dir().join(format!("th-cfg-expl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, SAMPLE).unwrap();
+        let cfg = Config::load_explicit(&p).unwrap();
+        assert_eq!(cfg.default_model.as_deref(), Some("sonnet"));
+        assert_eq!(cfg.source_path.as_deref(), Some(p.as_path()));
+        // A missing file is an error naming --config and the path; no fallback.
+        let missing = dir.join("nope.json");
+        let err = Config::load_explicit(&missing).unwrap_err();
+        assert!(err.contains("--config"), "{err}");
+        assert!(err.contains("nope.json"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
