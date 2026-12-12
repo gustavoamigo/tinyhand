@@ -58,6 +58,7 @@ fn e2e_single_shot_uses_bash_to_create_file() {
         ])
         .current_dir(&dir)
         .env("TINYHAND_CONFIG", &config)
+        .env("HOME", &dir)
         .env_remove("TINYHAND_MODEL")
         .output()
         .unwrap();
@@ -94,6 +95,7 @@ fn e2e_model_can_inspect_and_summarize_its_own_context() {
         ])
         .current_dir(&dir)
         .env("TINYHAND_CONFIG", &config)
+        .env("HOME", &dir)
         .env_remove("TINYHAND_MODEL")
         .output()
         .unwrap();
@@ -109,6 +111,7 @@ fn e2e_model_can_inspect_and_summarize_its_own_context() {
         ])
         .current_dir(&dir)
         .env("TINYHAND_CONFIG", &config)
+        .env("HOME", &dir)
         .env_remove("TINYHAND_MODEL")
         .output()
         .unwrap();
@@ -145,6 +148,7 @@ fn e2e_view_image_sends_the_image_to_the_model() {
         ])
         .current_dir(&dir)
         .env("TINYHAND_CONFIG", &config)
+        .env("HOME", &dir)
         .env_remove("TINYHAND_MODEL")
         .output()
         .unwrap();

@@ -274,7 +274,16 @@ const MCP_LINE: &str = "mcp: run `mcp-cli` to list MCP servers and tools; `mcp-c
 /// (mcp-cli/src/main.rs `config_path`): `$MCP_CONFIG_PATH` set and
 /// non-empty; else `mcp_servers.json` in the session's cwd — the directory
 /// the model's commands run in; else `~/.config/mcp/mcp_servers.json`.
-fn mcp_config_found(cwd: &Path) -> bool {
+/// `session_env` — the session's env-file variables — counts ahead of the
+/// process environment: the session-start script runs before the first
+/// message is built, so a script that sets `MCP_CONFIG_PATH` turns the
+/// line on.
+fn mcp_config_found(cwd: &Path, session_env: &[(String, String)]) -> bool {
+    if let Some((_, v)) = session_env.iter().find(|(n, _)| n == "MCP_CONFIG_PATH") {
+        if !v.is_empty() {
+            return true;
+        }
+    }
     if let Ok(p) = std::env::var("MCP_CONFIG_PATH") {
         if !p.is_empty() {
             return true;
@@ -408,9 +417,19 @@ fn substitute_once(template: &str, values: &[(&str, &str)]) -> String {
 /// built-in template; the same placeholders are substituted in a single
 /// pass, so a template without other placeholders gives its text verbatim
 /// with the task in place of `{task}`, a template without `{instructions}`
-/// gets no instructions even when the files exist, and a template without
-/// `{mcp}` never gets the mcp-cli line.
-pub fn environment_block(cwd: &Path, session_path: &Path, task: &str, template_override: Option<&str>) -> String {
+/// gets no instructions even when the files exist, one without `{mcp}`
+/// never gets the mcp-cli line, and one without `{session_start}` never
+/// gets the session-start script's text. `session_start` is the script's
+/// stdout, ready for the placeholder; `session_env` are the session's
+/// env-file variables, which the `{mcp}` check sees.
+pub fn environment_block(
+    cwd: &Path,
+    session_path: &Path,
+    task: &str,
+    template_override: Option<&str>,
+    session_start: &str,
+    session_env: &[(String, String)],
+) -> String {
     let template = template_override.unwrap_or(ENVIRONMENT_TEMPLATE);
     let git = match git_root(cwd) {
         Some(root) => format!("git repository: {}\n", root.display()),
@@ -421,7 +440,7 @@ pub fn environment_block(cwd: &Path, session_path: &Path, task: &str, template_o
     } else {
         String::new()
     };
-    let mcp = if template.contains("{mcp}") && mcp_config_found(cwd) {
+    let mcp = if template.contains("{mcp}") && mcp_config_found(cwd, session_env) {
         MCP_LINE
     } else {
         ""
@@ -430,7 +449,7 @@ pub fn environment_block(cwd: &Path, session_path: &Path, task: &str, template_o
     let date = civil_date(SystemTime::now());
     let cwd_s = cwd.display().to_string();
     let session_s = session_path.display().to_string();
-    let values: [(&str, &str); 8] = [
+    let values: [(&str, &str); 9] = [
         ("cwd", &cwd_s),
         ("os", &os),
         ("date", &date),
@@ -438,9 +457,248 @@ pub fn environment_block(cwd: &Path, session_path: &Path, task: &str, template_o
         ("transcript", &session_s),
         ("mcp", mcp),
         ("instructions", &instructions),
+        ("session_start", session_start),
         ("task", task),
     ];
     substitute_once(template, &values)
+}
+
+// ---------------------------------------------------------------------------
+// The session-start script
+// ---------------------------------------------------------------------------
+
+/// Seconds before a session-start script is killed.
+pub const SESSION_START_TIMEOUT_S: u64 = 30;
+
+/// The session-start script for this config, if any: the `session_start`
+/// config key (a path relative to the config file), else
+/// `~/.config/tinyhand/session.sh` when it exists as a file. `None` when
+/// there is none, and then a session start does exactly what it always did.
+pub fn session_start_script(config: &Config) -> Option<PathBuf> {
+    if let Some(p) = config.session_start_path() {
+        return Some(p);
+    }
+    let home = home_dir()?;
+    let f = home.join(".config/tinyhand/session.sh");
+    f.is_file().then_some(f)
+}
+
+/// Run the session-start script, if any, for a session starting now.
+/// `bash <path>` by argv — no value ever enters a command string — in the
+/// session's cwd, stdin from /dev/null, outside the sandbox, with a
+/// 30-second timeout, with tinyhand's environment plus the TINYHAND_*
+/// variables below; the session dir and an empty session.env exist before
+/// it runs. Its stdout becomes the `{session_start}` text; its stderr goes
+/// to tinyhand's stderr. A non-zero exit, the timeout, or a script that
+/// cannot be started fails the session start with an error naming the
+/// script and including the end of its stderr. Returns the stdout text.
+pub fn run_session_start(
+    config: &Config,
+    cwd: &Path,
+    session_path: &Path,
+    mode: &str,
+    client: &str,
+    mcp_servers: &str,
+    model_id: &str,
+) -> Result<String, String> {
+    run_session_start_with_timeout(config, cwd, session_path, mode, client, mcp_servers, model_id, SESSION_START_TIMEOUT_S)
+}
+
+/// The runner with the timeout as a parameter: the test-only seam, so a
+/// test never waits the full 30 seconds.
+fn run_session_start_with_timeout(
+    config: &Config,
+    cwd: &Path,
+    session_path: &Path,
+    mode: &str,
+    client: &str,
+    mcp_servers: &str,
+    model_id: &str,
+    timeout_s: u64,
+) -> Result<String, String> {
+    let Some(script) = session_start_script(config) else {
+        return Ok(String::new());
+    };
+    let dir = session_dir(session_path);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let env_file = dir.join("session.env");
+    std::fs::write(&env_file, "").map_err(|e| format!("cannot create {}: {e}", env_file.display()))?;
+    // stdout and stderr go to files, never pipes: a background process the
+    // script leaves behind cannot block the reads, as with bash output.
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let out_file = std::env::temp_dir().join(format!("tinyhand-session-start-{nanos:x}-{:x}-out", std::process::id()));
+    let err_file = std::env::temp_dir().join(format!("tinyhand-session-start-{nanos:x}-{:x}-err", std::process::id()));
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(std::fs::File::create(&out_file).map_err(|e| format!("cannot create {}: {e}", out_file.display()))?))
+        .stderr(Stdio::from(std::fs::File::create(&err_file).map_err(|e| format!("cannot create {}: {e}", err_file.display()))?));
+    cmd.env("TINYHAND_CWD", cwd)
+        .env("TINYHAND_SESSION_DIR", &dir)
+        .env("TINYHAND_MODE", mode)
+        .env("TINYHAND_CLIENT", client)
+        .env("TINYHAND_MODEL", model_id)
+        .env("TINYHAND_MCP_SERVERS", mcp_servers)
+        .env("TINYHAND_ENV_FILE", &env_file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // own process group, so the timeout kills the whole tree
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_file);
+            let _ = std::fs::remove_file(&err_file);
+            return Err(format!("cannot start the session start script {}: {e}", script.display()));
+        }
+    };
+    let pid = child.id();
+    let start = std::time::Instant::now();
+    let timeout = std::time::Duration::from_secs(timeout_s);
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_file);
+                let _ = std::fs::remove_file(&err_file);
+                return Err(format!("the session start script {} failed (IoError: {e})", script.display()));
+            }
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            #[cfg(unix)]
+            unsafe {
+                libc_kill_pgid(pid);
+            }
+            break child.wait().map_err(|e| format!("the session start script {} failed (IoError: {e})", script.display()))?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let stdout = std::fs::read(&out_file).unwrap_or_default();
+    let stderr = std::fs::read(&err_file).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_file);
+    let _ = std::fs::remove_file(&err_file);
+    // The script's stderr goes to tinyhand's stderr.
+    if !stderr.is_empty() {
+        eprint!("{}", String::from_utf8_lossy(&stderr));
+    }
+    if timed_out {
+        return Err(with_stderr_tail(
+            format!("the session start script {} timed out after {}s", script.display(), timeout_s),
+            &stderr,
+        ));
+    }
+    let code = status.code().or_else(|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal().map(|s| -(s as i32))
+        }
+        #[cfg(not(unix))]
+        None
+    });
+    if code != Some(0) {
+        let detail = match code {
+            Some(c) if c < 0 => format!("signal {}", -c),
+            Some(c) => format!("exit {c}"),
+            None => "an unknown status".to_string(),
+        };
+        return Err(with_stderr_tail(
+            format!("the session start script {} failed ({detail})", script.display()),
+            &stderr,
+        ));
+    }
+    Ok(session_start_text(&stdout))
+}
+
+/// The script's stdout as `{session_start}` text: verbatim, with "\n"
+/// added when it does not end in one; "" when it is empty or only
+/// whitespace.
+fn session_start_text(stdout: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stdout).into_owned();
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    if text.ends_with('\n') {
+        text
+    } else {
+        format!("{text}\n")
+    }
+}
+
+/// The end of a script's stderr for an error message: the last 2,000
+/// characters, marked when cut.
+fn stderr_tail(stderr: &[u8]) -> String {
+    const MAX: usize = 2_000;
+    let text = String::from_utf8_lossy(stderr).into_owned();
+    let count = text.chars().count();
+    if count <= MAX {
+        text
+    } else {
+        let start = text.char_indices().nth(count - MAX).map(|(i, _)| i).unwrap_or(0);
+        format!("\u{2026}{}", &text[start..])
+    }
+}
+
+fn with_stderr_tail(msg: String, stderr: &[u8]) -> String {
+    let tail = stderr_tail(stderr);
+    if tail.trim().is_empty() {
+        msg
+    } else {
+        format!("{msg}: {tail}")
+    }
+}
+
+/// Whether a session.env variable name is valid: `[A-Za-z_][A-Za-z0-9_]*`.
+fn env_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Read a session's env file (`<session dir>/session.env`): each non-empty
+/// line must be `NAME=value`, NAME matching `[A-Za-z_][A-Za-z0-9_]*`, the
+/// value the rest of the line taken literally (no quotes, no expansion).
+/// Any other line fails, naming the line number. A missing file gives no
+/// variables.
+pub fn read_session_env(session_dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let path = session_dir.join("session.env");
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(eq) = line.find('=') else {
+            return Err(format!(
+                "invalid session.env {}: line {}: expected NAME=value, got: {line}",
+                path.display(),
+                i + 1
+            ));
+        };
+        let name = &line[..eq];
+        if !env_name_ok(name) {
+            return Err(format!(
+                "invalid session.env {}: line {}: invalid variable name: {line}",
+                path.display(),
+                i + 1
+            ));
+        }
+        out.push((name.to_string(), line[eq + 1..].to_string()));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -849,6 +1107,8 @@ pub struct BashOptions<'a> {
     pub sandbox: bool,
     /// Env var names to strip from the sandboxed child (API keys).
     pub strip_env: &'a [String],
+    /// The session's env-file variables, added to every command.
+    pub env: &'a [(String, String)],
     /// Set to true to kill the running command.
     pub cancel: &'a AtomicBool,
     /// Shared slot so a cancel handler can kill the active child.
@@ -897,10 +1157,18 @@ pub fn exec_bash(
         for key in opts.strip_env {
             c.env_remove(key);
         }
+        // The session's variables are added after the stripping: no name
+        // is refused.
+        for (k, v) in opts.env {
+            c.env(k, v);
+        }
         c
     } else {
         let mut c = Command::new(&shell);
         c.arg("-c").arg(command);
+        for (k, v) in opts.env {
+            c.env(k, v);
+        }
         c
     };
 
@@ -1411,6 +1679,18 @@ pub struct Agent {
     pub cwd: PathBuf,
     /// Register `ask_user` (only when the ACP client supports elicitation.form).
     pub include_ask_user: bool,
+    /// TINYHAND_MODE for the session-start script: "cli" or "acp".
+    pub start_mode: String,
+    /// TINYHAND_CLIENT: the ACP client's name, "" in the CLI.
+    pub client_name: String,
+    /// TINYHAND_MCP_SERVERS: session/new's mcpServers as received, "[]"
+    /// in the CLI or when absent.
+    pub mcp_servers_json: String,
+    /// The ACP frontend ran the session-start script at session/new and
+    /// hands its stdout in; the CLI runs the script itself.
+    pub session_start_text: Option<String>,
+    /// The session's env-file variables, added to every command this run.
+    session_env: Vec<(String, String)>,
     cancel: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<ChildPid>>>,
     bash_calls: usize,
@@ -1424,6 +1704,11 @@ impl Agent {
             session_path,
             cwd,
             include_ask_user: false,
+            start_mode: "cli".into(),
+            client_name: String::new(),
+            mcp_servers_json: "[]".into(),
+            session_start_text: None,
+            session_env: Vec::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             child_slot: Arc::new(Mutex::new(None)),
             bash_calls: 0,
@@ -1586,6 +1871,23 @@ impl Agent {
     pub fn run(&mut self, prompt: Option<&str>, fe: &mut dyn Frontend) -> Result<bool, String> {
         let mut messages = load_context(&self.session_path);
         if messages.is_empty() {
+            // Session start: the script runs once, here, unless the ACP
+            // frontend already ran it at session/new and hands its stdout
+            // in. Its variables are read before the first message is built,
+            // so the {mcp} check sees them.
+            let start_text = match self.session_start_text.clone() {
+                Some(t) => t,
+                None => run_session_start(
+                    &self.config,
+                    &self.cwd,
+                    &self.session_path,
+                    &self.start_mode,
+                    &self.client_name,
+                    &self.mcp_servers_json,
+                    &self.model.model_id,
+                )?,
+            };
+            self.session_env = read_session_env(&session_dir(&self.session_path))?;
             // Fresh session: the system prompt carries nothing else; the
             // environment goes in the first user message, followed by the task.
             let sys = Message::system(self.system_prompt()?);
@@ -1593,14 +1895,26 @@ impl Agent {
             messages.push(sys);
             let task = prompt.unwrap_or("");
             let template = self.config.environment_override()?;
-            let text = environment_block(&self.cwd, &self.session_path, task, template.as_deref());
+            let text = environment_block(
+                &self.cwd,
+                &self.session_path,
+                task,
+                template.as_deref(),
+                &start_text,
+                &self.session_env,
+            );
             let msg = Message::user(text);
             append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
             messages.push(msg);
-        } else if let Some(p) = prompt {
-            let msg = Message::user(p);
-            append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
-            messages.push(msg);
+        } else {
+            // Not a fresh session: no script runs, but the session's env
+            // file is read again, so a resumed session keeps its variables.
+            self.session_env = read_session_env(&session_dir(&self.session_path))?;
+            if let Some(p) = prompt {
+                let msg = Message::user(p);
+                append_message(&self.session_path, &msg).map_err(|e| e.to_string())?;
+                messages.push(msg);
+            }
         }
 
         let mut empty_replies = 0usize;
@@ -1747,6 +2061,7 @@ impl Agent {
                 let opts = BashOptions {
                     sandbox: sandboxed,
                     strip_env: &self.config.api_key_envs(),
+                    env: &self.session_env,
                     cancel: &self.cancel,
                     child_slot: &self.child_slot,
                 };
@@ -2135,7 +2450,7 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("th-env-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let block = environment_block(&dir, &dir.join("s.jsonl"), "do the task", None);
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "do the task", None, "", &[]);
             assert!(block.starts_with("<context>\n<environment>\ncwd: "), "{block}");
             assert!(block.contains("os: "), "{block}");
             assert!(block.contains("shell: bash (commands run in bash -c)\n"), "{block}");
@@ -2302,7 +2617,7 @@ mod tests {
             let repo = temp_dir("literal");
             std::fs::create_dir(repo.join(".git")).unwrap();
             std::fs::write(repo.join("AGENTS.md"), "keep {task} and {cwd} literal").unwrap();
-            let block = environment_block(&repo, &repo.join("s.jsonl"), "do the task", Some("T{instructions}K{task}"));
+            let block = environment_block(&repo, &repo.join("s.jsonl"), "do the task", Some("T{instructions}K{task}"), "", &[]);
             assert!(block.contains("keep {task} and {cwd} literal"), "{block}");
             assert!(!block.contains("{instructions}"), "{block}");
             // The task is substituted at its own placeholder, once.
@@ -2313,18 +2628,19 @@ mod tests {
 
     #[test]
     fn environment_file_without_the_placeholders_gets_no_instructions_or_mcp_line() {
-        // Even with instruction files and an mcp config on disk, a template
-        // without {instructions} (the benchmark rig's) and without {mcp} is
-        // unchanged.
+        // Even with instruction files, an mcp config on disk, and session
+        // start text, a template without {instructions} (the benchmark
+        // rig's), without {mcp}, and without {session_start} is unchanged.
         let repo = temp_dir("noholder");
         std::fs::create_dir(repo.join(".git")).unwrap();
         std::fs::write(repo.join("AGENTS.md"), "project rules").unwrap();
         std::fs::write(repo.join("mcp_servers.json"), "{}").unwrap();
         let template = "<environment>\ncwd: /app\n</environment>\n\n{task}\n";
-        let block = environment_block(&repo, &repo.join("s.jsonl"), "do the task", Some(template));
+        let block = environment_block(&repo, &repo.join("s.jsonl"), "do the task", Some(template), "SCRIPT TEXT", &[]);
         assert_eq!(block, "<environment>\ncwd: /app\n</environment>\n\ndo the task\n");
         assert!(!block.contains("project rules"), "{block}");
         assert!(!block.contains("mcp:"), "{block}");
+        assert!(!block.contains("SCRIPT TEXT"), "{block}");
         let _ = std::fs::remove_dir_all(&repo);
     }
 
@@ -2333,7 +2649,7 @@ mod tests {
         with_clean_env(None, |_| {
             let dir = temp_dir("unchanged");
             let session = dir.join("s.jsonl");
-            let block = environment_block(&dir, &session, "do the task", None);
+            let block = environment_block(&dir, &session, "do the task", None, "", &[]);
             // No mcp config either: the line is out, skills line directly
             // followed by </environment>.
             let expected = format!(
@@ -2356,7 +2672,7 @@ mod tests {
     fn no_mcp_config_leaves_the_line_out() {
         with_clean_env(None, |_| {
             let dir = temp_dir("mcp-none");
-            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None, "", &[]);
             assert!(!block.contains("mcp:"), "{block}");
             assert!(
                 block.contains(&format!("{SKILLS_LINE}\n</environment>")),
@@ -2371,7 +2687,7 @@ mod tests {
         with_clean_env(None, |_| {
             let dir = temp_dir("mcp-cwd");
             std::fs::write(dir.join("mcp_servers.json"), "{}").unwrap();
-            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None, "", &[]);
             assert!(
                 block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
                 "{block}"
@@ -2388,7 +2704,7 @@ mod tests {
             std::fs::write(cfg.join("mcp_servers.json"), "{}").unwrap();
             // The session cwd holds no mcp_servers.json.
             let dir = temp_dir("mcp-home");
-            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None, "", &[]);
             assert!(
                 block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
                 "{block}"
@@ -2405,7 +2721,7 @@ mod tests {
         std::fs::write(&file, "{}").unwrap();
         with_clean_env(Some(&file), |_| {
             let dir = temp_dir("mcp-env");
-            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None, "", &[]);
             assert!(
                 block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
                 "{block}"
@@ -2416,18 +2732,192 @@ mod tests {
         // An empty value does not count, and neither does a path to nothing.
         with_clean_env(Some(Path::new("")), |_| {
             let dir = temp_dir("mcp-empty");
-            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None, "", &[]);
             assert!(!block.contains("mcp:"), "{block}");
             let _ = std::fs::remove_dir_all(&dir);
         });
         with_clean_env(Some(Path::new("/nonexistent/mcp_servers.json")), |_| {
             let dir = temp_dir("mcp-missing");
-            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None);
+            let block = environment_block(&dir, &dir.join("s.jsonl"), "task", None, "", &[]);
             assert!(
                 block.contains(&format!("{SKILLS_LINE}\n{MCP_LINE}</environment>")),
                 "set and non-empty counts even when the file is missing: {block}"
             );
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A config whose `session_start` names `script.sh` in `dir`.
+    fn script_config(dir: &Path) -> Config {
+        Config {
+            session_start: Some("script.sh".into()),
+            source_path: Some(dir.join("config.json")),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn no_script_leaves_the_session_start_unchanged() {
+        with_clean_env(None, |_| {
+            let dir = temp_dir("start-none");
+            assert!(session_start_script(&Config::default()).is_none());
+            let session = dir.join("s.jsonl");
+            let text = run_session_start(&Config::default(), &dir, &session, "cli", "", "[]", "m").unwrap();
+            assert_eq!(text, "");
+            // Nothing is created: no session dir, no session.env.
+            assert!(!session.with_extension("").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn the_default_session_script_location_is_used() {
+        with_clean_env(None, |home| {
+            let script = home.join(".config/tinyhand/session.sh");
+            std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+            std::fs::write(&script, "#!/bin/bash\necho from-default-location").unwrap();
+            assert_eq!(session_start_script(&Config::default()).as_deref(), Some(script.as_path()));
+            let dir = temp_dir("start-default");
+            let session = dir.join("s.jsonl");
+            let text = run_session_start(&Config::default(), &dir, &session, "cli", "", "[]", "m").unwrap();
+            assert_eq!(text, "from-default-location\n");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn script_stdout_appears_in_the_first_message() {
+        with_clean_env(None, |_| {
+            let dir = temp_dir("start-text");
+            let config = script_config(&dir);
+            let session = dir.join("s.jsonl");
+            // No trailing newline: one is added.
+            std::fs::write(dir.join("script.sh"), "#!/bin/bash\nprintf 'hello from the script'").unwrap();
+            let text = run_session_start(&config, &dir, &session, "cli", "", "[]", "mock-model").unwrap();
+            assert_eq!(text, "hello from the script\n");
+            let block = environment_block(&dir, &session, "task", None, &text, &[]);
+            assert!(block.contains("hello from the script\n</context>"), "{block}");
+            // A trailing newline is not doubled.
+            std::fs::write(dir.join("script.sh"), "#!/bin/bash\necho one-line").unwrap();
+            let text = run_session_start(&config, &dir, &session, "cli", "", "[]", "mock-model").unwrap();
+            assert_eq!(text, "one-line\n");
+            // Empty or whitespace-only output gives "".
+            std::fs::write(dir.join("script.sh"), "#!/bin/bash\nprintf '  \n  '").unwrap();
+            let text = run_session_start(&config, &dir, &session, "cli", "", "[]", "mock-model").unwrap();
+            assert_eq!(text, "");
+            let block = environment_block(&dir, &session, "task", None, &text, &[]);
+            assert!(block.contains("</environment>\n</context>"), "{block}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn session_env_variables_reach_commands_and_the_mcp_check() {
+        with_clean_env(None, |_| {
+            let dir = temp_dir("start-env");
+            std::fs::write(
+                dir.join("script.sh"),
+                "#!/bin/bash\necho \"MY_VAR=session-var-value\" >> \"$TINYHAND_ENV_FILE\"\necho \"MCP_CONFIG_PATH=/nonexistent/mcp.json\" >> \"$TINYHAND_ENV_FILE\"\n",
+            )
+            .unwrap();
+            let config = script_config(&dir);
+            let session = dir.join("s.jsonl");
+            let text = run_session_start(&config, &dir, &session, "cli", "", "[]", "mock-model").unwrap();
+            assert_eq!(text, "");
+            let env = read_session_env(&session.with_extension("")).unwrap();
+            assert!(env.contains(&("MY_VAR".to_string(), "session-var-value".to_string())), "{env:?}");
+            // The {mcp} check sees the script's variables.
+            let block = environment_block(&dir, &session, "task", None, &text, &env);
+            assert!(block.contains(MCP_LINE), "{block}");
+            // The variables are added to the environment of commands.
+            let outfile = dir.join("out/1.txt");
+            let cancel = AtomicBool::new(false);
+            let slot = Mutex::new(None);
+            let outcome = exec_bash(
+                &dir,
+                "echo $MY_VAR",
+                10,
+                &outfile,
+                BashOptions { sandbox: false, strip_env: &[], env: &env, cancel: &cancel, child_slot: &slot },
+            )
+            .unwrap();
+            match outcome {
+                BashOutcome::Done(r) => assert!(r.output.contains("session-var-value"), "{}", r.output),
+                BashOutcome::Cancelled => panic!("should not be cancelled"),
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn malformed_session_env_line_fails_naming_the_line() {
+        let dir = temp_dir("badenv");
+        let sdir = dir.join("s");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(sdir.join("session.env"), "GOOD=1\nbad line\n").unwrap();
+        let err = read_session_env(&sdir).unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("bad line"), "{err}");
+        // An invalid name fails too.
+        std::fs::write(sdir.join("session.env"), "9X=1\n").unwrap();
+        let err = read_session_env(&sdir).unwrap_err();
+        assert!(err.contains("line 1"), "{err}");
+        // A missing file gives no variables.
+        std::fs::remove_dir_all(&sdir).unwrap();
+        assert!(read_session_env(&sdir).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonzero_exit_fails_naming_the_script_and_its_stderr() {
+        with_clean_env(None, |_| {
+            let dir = temp_dir("start-fail");
+            std::fs::write(dir.join("script.sh"), "#!/bin/bash\necho 'boom on stderr' >&2\nexit 3\n").unwrap();
+            let config = script_config(&dir);
+            let err = run_session_start(&config, &dir, &dir.join("s.jsonl"), "cli", "", "[]", "m").unwrap_err();
+            assert!(err.contains(&dir.join("script.sh").display().to_string()), "{err}");
+            assert!(err.contains("boom on stderr"), "{err}");
+            assert!(err.contains("exit 3"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn timeout_kills_the_script() {
+        with_clean_env(None, |_| {
+            let dir = temp_dir("start-timeout");
+            std::fs::write(dir.join("script.sh"), "#!/bin/bash\nsleep 30\n").unwrap();
+            let config = script_config(&dir);
+            let start = std::time::Instant::now();
+            // The test-only seam: a short timeout, never the full 30 s.
+            let err = run_session_start_with_timeout(&config, &dir, &dir.join("s.jsonl"), "cli", "", "[]", "m", 1).unwrap_err();
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+            assert!(err.contains(&dir.join("script.sh").display().to_string()), "{err}");
+            assert!(err.contains("timed out"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn script_variables_never_enter_a_command_string() {
+        with_clean_env(None, |_| {
+            let dir = temp_dir("start-argv");
+            let sentinel = std::env::temp_dir().join(format!("th-pwned-{}", std::process::id()));
+            let _ = std::fs::remove_file(&sentinel);
+            std::fs::write(
+                dir.join("script.sh"),
+                "#!/bin/bash\nprintf '%s' \"$TINYHAND_MCP_SERVERS\" > \"$TINYHAND_SESSION_DIR/received\"\n",
+            )
+            .unwrap();
+            let config = script_config(&dir);
+            let session = dir.join("s.jsonl");
+            let value = format!(r#"[{{"name": "x; touch {}"}}"#, sentinel.display());
+            run_session_start(&config, &dir, &session, "acp", "TestClient", &value, "m").unwrap();
+            assert!(!sentinel.exists(), "a value was placed into a command string");
+            let received = std::fs::read_to_string(session.with_extension("").join("received")).unwrap();
+            assert_eq!(received, value);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_file(&sentinel);
         });
     }
 
@@ -2463,7 +2953,7 @@ mod tests {
             "echo out; echo err >&2; exit 3",
             120,
             &outfile,
-            BashOptions { sandbox: false, strip_env: &[], cancel: &cancel, child_slot: &slot },
+            BashOptions { sandbox: false, strip_env: &[], env: &[], cancel: &cancel, child_slot: &slot },
         )
         .unwrap();
         match outcome {
@@ -2494,7 +2984,7 @@ mod tests {
             "sleep 30",
             1,
             &outfile,
-            BashOptions { sandbox: false, strip_env: &[], cancel: &cancel, child_slot: &slot },
+            BashOptions { sandbox: false, strip_env: &[], env: &[], cancel: &cancel, child_slot: &slot },
         )
         .unwrap();
         let elapsed = start.elapsed();
@@ -2681,35 +3171,39 @@ mod tests {
 
     #[test]
     fn cancelled_tool_calls_all_get_results() {
-        let dir = std::env::temp_dir().join(format!("th-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let url = mock_provider_url(vec![
-            two_bash_calls_response("c1", "c2"),
-            json!({ "choices": [ { "message": { "role": "assistant", "content": "never" } } ] }),
-        ]);
-        let model = ResolvedModel {
-            alias: "m".into(),
-            model_id: "mock".into(),
-            wire: Wire::Openai,
-            url,
-            api_key: None,
-            reasoning_effort: None,
-            max_output_tokens: None,
-            context_window: None,
-            send_reasoning: None,
-        };
-        let session = dir.join("ctx.jsonl");
-        let mut agent = Agent::new(Config::default(), model, session.clone(), dir.clone());
-        let mut fe = CancelAfterFirstTool { done: 0 };
-        let completed = agent.run(Some("go"), &mut fe).unwrap();
-        assert!(!completed, "run should report cancellation");
-        let msgs = load_context(&session);
-        let tool_msgs: Vec<&Message> = msgs.iter().filter(|m| m.role == "tool").collect();
-        assert_eq!(tool_msgs.len(), 2, "both tool calls need results: {msgs:?}");
-        assert_eq!(tool_msgs[0].tool_call_id.as_deref(), Some("c1"));
-        assert_eq!(tool_msgs[1].tool_call_id.as_deref(), Some("c2"));
-        assert_eq!(tool_msgs[1].content.as_ref().map(|c| c.text()).as_deref(), Some("[cancelled]"));
-        let _ = std::fs::remove_dir_all(&dir);
+        // Hermetic: no session-start script may run from the real $HOME.
+        with_clean_env(None, |_| {
+
+            let dir = std::env::temp_dir().join(format!("th-cancel-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let url = mock_provider_url(vec![
+                two_bash_calls_response("c1", "c2"),
+                json!({ "choices": [ { "message": { "role": "assistant", "content": "never" } } ] }),
+            ]);
+            let model = ResolvedModel {
+                alias: "m".into(),
+                model_id: "mock".into(),
+                wire: Wire::Openai,
+                url,
+                api_key: None,
+                reasoning_effort: None,
+                max_output_tokens: None,
+                context_window: None,
+                send_reasoning: None,
+            };
+            let session = dir.join("ctx.jsonl");
+            let mut agent = Agent::new(Config::default(), model, session.clone(), dir.clone());
+            let mut fe = CancelAfterFirstTool { done: 0 };
+            let completed = agent.run(Some("go"), &mut fe).unwrap();
+            assert!(!completed, "run should report cancellation");
+            let msgs = load_context(&session);
+            let tool_msgs: Vec<&Message> = msgs.iter().filter(|m| m.role == "tool").collect();
+            assert_eq!(tool_msgs.len(), 2, "both tool calls need results: {msgs:?}");
+            assert_eq!(tool_msgs[0].tool_call_id.as_deref(), Some("c1"));
+            assert_eq!(tool_msgs[1].tool_call_id.as_deref(), Some("c2"));
+            assert_eq!(tool_msgs[1].content.as_ref().map(|c| c.text()).as_deref(), Some("[cancelled]"));
+            let _ = std::fs::remove_dir_all(&dir);
+        });
     }
 
     struct CancelAfterFirstTool {

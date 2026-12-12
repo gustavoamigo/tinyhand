@@ -7,6 +7,6 @@ date: {date}
 {git}transcript: {transcript}
 skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md
 {mcp}</environment>
-{instructions}</context>
+{instructions}{session_start}</context>
 
 {task}

@@ -34,6 +34,10 @@ struct SessionHandle {
     child: Arc<Mutex<Option<ChildPid>>>,
     /// True while a session/prompt is running, so a second prompt is rejected.
     busy: Arc<AtomicBool>,
+    /// The session-start script's stdout, run once at session/new.
+    session_start_text: String,
+    /// session/new's mcpServers, as compact JSON exactly as received.
+    mcp_servers_json: String,
 }
 
 /// The model selector as an ACP v1 `SessionConfigOption` (select), as
@@ -120,6 +124,8 @@ struct Shared {
     pending: HashMap<String, Sender<Value>>,
     next_id: u64,
     form_elicitation: bool,
+    /// The client's `clientInfo.name` from initialize, "" when absent.
+    client_name: String,
 }
 
 pub struct Acp {
@@ -266,6 +272,7 @@ pub fn run() {
             pending: HashMap::new(),
             next_id: 0,
             form_elicitation: false,
+            client_name: String::new(),
         })),
         out: Arc::new(Mutex::new(std::io::stdout())),
     });
@@ -320,6 +327,12 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     .get("clientCapabilities")
                     .map(|c| c.get("elicitation").map(|e| e.get("form").is_some()).unwrap_or(false))
                     .unwrap_or(false);
+                shared.client_name = params
+                    .get("clientInfo")
+                    .and_then(|c| c.get("name"))
+                    .and_then(|n| n.as_str())
+                    .unwrap_or("")
+                    .to_string();
             }
             acp.respond(
                 id,
@@ -342,6 +355,39 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "session".into());
+            // session/new's mcpServers, as compact JSON exactly as received.
+            let mcp_servers = params
+                .get("mcpServers")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "[]".to_string());
+            // The session-start script runs once, here; its failure fails
+            // the session start, which is this response.
+            let (config, client_name, model_id) = {
+                let shared = acp.shared.lock().unwrap();
+                let current = shared.config.default_model.clone().unwrap_or_default();
+                let model_id = shared
+                    .config
+                    .models
+                    .get(&current)
+                    .map(|d| d.id.clone())
+                    .unwrap_or_default();
+                (shared.config.clone(), shared.client_name.clone(), model_id)
+            };
+            let session_start_text = match agent::run_session_start(
+                &config,
+                &cwd,
+                &session_path,
+                "acp",
+                &client_name,
+                &mcp_servers,
+                &model_id,
+            ) {
+                Ok(text) => text,
+                Err(e) => {
+                    acp.error(id, -32603, e);
+                    return;
+                }
+            };
             let mut handle = SessionHandle {
                 cwd: cwd.clone(),
                 session_path: session_path.clone(),
@@ -349,6 +395,8 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 cancel: Arc::new(AtomicBool::new(false)),
                 child: Arc::new(Mutex::new(None)),
                 busy: Arc::new(AtomicBool::new(false)),
+                session_start_text,
+                mcp_servers_json: mcp_servers,
             };
             let models = {
                 let mut shared = acp.shared.lock().unwrap();
@@ -430,7 +478,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 })
                 .unwrap_or_default();
 
-            let (cwd, session_path, cancel, model_alias, form_elicitation, busy) = {
+            let (cwd, session_path, cancel, model_alias, form_elicitation, busy, session_start_text, mcp_servers_json, client_name) = {
                 let shared = acp.shared.lock().unwrap();
                 match shared.sessions.get(&session_id) {
                     Some(s) => {
@@ -445,6 +493,9 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                             s.model_alias.clone(),
                             shared.form_elicitation,
                             s.busy.clone(),
+                            s.session_start_text.clone(),
+                            s.mcp_servers_json.clone(),
+                            shared.client_name.clone(),
                         )
                     }
                     None => {
@@ -472,6 +523,10 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 };
                 let mut agent = Agent::new(config, model, session_path, cwd);
                 agent.include_ask_user = form_elicitation;
+                agent.start_mode = "acp".into();
+                agent.client_name = client_name;
+                agent.mcp_servers_json = mcp_servers_json;
+                agent.session_start_text = Some(session_start_text);
                 // The session's cancel flag must also interrupt exec_bash.
                 agent.set_cancel(cancel.clone());
                 let child_slot = {
@@ -602,6 +657,10 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     cancel: Arc::new(AtomicBool::new(false)),
                     child: Arc::new(Mutex::new(None)),
                     busy: Arc::new(AtomicBool::new(false)),
+                    // A loaded session is not a session start: the script
+                    // is not re-run, and its env file is read again.
+                    session_start_text: String::new(),
+                    mcp_servers_json: "[]".to_string(),
                 });
                 let current = shared
                     .sessions

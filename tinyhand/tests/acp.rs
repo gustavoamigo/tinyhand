@@ -21,6 +21,7 @@ impl AcpClient {
             .arg("--acp")
             .current_dir(cwd)
             .env("TINYHAND_CONFIG", config)
+            .env("HOME", cwd)
             .env_remove("TINYHAND_MODEL")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -26,6 +26,7 @@ fn run_cli(cwd: &Path, config: &Path, args: &[&str]) -> std::process::Output {
         .args(args)
         .current_dir(cwd)
         .env("TINYHAND_CONFIG", config)
+        .env("HOME", cwd)
         .env_remove("TINYHAND_MODEL")
         .output()
         .unwrap()

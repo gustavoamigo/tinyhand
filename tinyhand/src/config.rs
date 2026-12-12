@@ -74,11 +74,17 @@ pub struct Config {
     pub system_prompt_file: Option<String>,
     /// Replaces prompts/environment.md at run time; relative to this config
     /// file, same placeholders ({cwd} {os} {date} {git} {transcript} {mcp}
-    /// {instructions} {task}); a template without {instructions} gets no
-    /// instructions even when the files exist, and one without {mcp} never
-    /// gets the mcp-cli line.
+    /// {instructions} {session_start} {task}); a template without
+    /// {instructions} gets no instructions even when the files exist, one
+    /// without {mcp} never gets the mcp-cli line, and one without
+    /// {session_start} never gets the script's text.
     #[serde(default)]
     pub environment_file: Option<String>,
+    /// Names a session-start script (a path relative to the config file,
+    /// like `system_prompt_file`); refused in the project config, where a
+    /// repository must never run code by being opened.
+    #[serde(default)]
+    pub session_start: Option<String>,
     /// Default seconds before a bash command is killed (default 120).
     #[serde(default)]
     pub bash_timeout_s: Option<u64>,
@@ -128,7 +134,17 @@ impl Config {
     pub fn load() -> Result<Config, String> {
         for path in Self::candidate_paths() {
             if path.is_file() {
-                return Self::load_from(&path);
+                let cfg = Self::load_from(&path)?;
+                // A repository must never run code by being opened: the
+                // project-local config cannot name a session-start script.
+                if cfg.session_start.is_some() && path == Path::new("./.tinyhand/config.json") {
+                    let named = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+                    return Err(format!(
+                        "session_start is refused in the project config {}: a repository must never run code by being opened",
+                        named.display()
+                    ));
+                }
+                return Ok(cfg);
             }
         }
         Ok(Config::default())
@@ -173,6 +189,13 @@ impl Config {
         std::fs::read_to_string(&path)
             .map(Some)
             .map_err(|e| format!("cannot read environment_file {}: {e}", path.display()))
+    }
+
+    /// The `session_start` override as a path (relative paths resolve
+    /// against the config file's directory, like `system_prompt_file`'s).
+    /// `None` when the key is absent.
+    pub fn session_start_path(&self) -> Option<PathBuf> {
+        self.session_start.as_ref().map(|rel| self.resolve_config_path(rel))
     }
 
     /// Every `api_key_env` name referenced across all providers.

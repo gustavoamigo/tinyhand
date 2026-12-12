@@ -75,18 +75,22 @@ decision). Global keys: `bash_timeout_s` (default 120),
 `request_timeout_s` (default 1800 — a 32,768-token reply at 57 tok/s
 takes ~575 s), `compaction` (see below), `system_prompt_file` (a path
 relative to the config file that replaces `prompts/system.md` at run
-time), and `environment_file` (a path relative to the config file that
+time), `session_start` (names a session-start script; see below), and
+`environment_file` (a path relative to the config file that
 replaces the built-in `prompts/environment.md` template at run time;
 the same placeholders — `{cwd}` `{os}` `{date}` `{git}` `{transcript}`
-`{mcp}` `{instructions}` `{task}` — are substituted in a single pass, so
-a template without other placeholders gives its text verbatim with the
-task in place of `{task}`, and text that came from a file or from the
-task is never scanned for placeholders again. `{instructions}` expands
-to the instructions files below — each block ending in a newline — or
-to nothing when there are none, so a template without `{instructions}`
-gets no instructions even when the files exist. `{mcp}` expands to the
-mcp-cli line or to nothing, depending on whether mcp-cli would find a
-config (see below), so a template without `{mcp}` never gets the line).
+`{mcp}` `{instructions}` `{session_start}` `{task}` — are substituted in
+a single pass, so a template without other placeholders gives its text
+verbatim with the task in place of `{task}`, and text that came from a
+file or from the task is never scanned for placeholders again.
+`{instructions}` expands to the instructions files below — each block
+ending in a newline — or to nothing when there are none, so a template
+without `{instructions}` gets no instructions even when the files exist.
+`{mcp}` expands to the mcp-cli line or to nothing, depending on whether
+mcp-cli would find a config (see below), so a template without `{mcp}`
+never gets the line. `{session_start}` expands to the session-start
+script's text (see below) or to nothing, so a template without
+`{session_start}` never gets it).
 
 ### Environment overrides
 
@@ -143,6 +147,78 @@ messages. Set `compaction.enabled: false` to turn it off.
 
 Sub-agents are just `tinyhand "<subtask>"` (optionally `-m qwen`) invoked
 from `bash`.
+
+### Session-start script
+
+`~/.config/tinyhand/session.sh` (when it exists as a file), or the file
+named by the `session_start` config key (a path relative to the config
+file, like `system_prompt_file`), runs once when a session starts: a new
+CLI session and every ACP `session/new`, not on resume. A `session_start`
+key in a project config (`./.tinyhand/config.json`) is refused — a
+repository must never run code by being opened. Without a script,
+everything is exactly as before.
+
+The script runs as `bash <path>` by argv — no value ever enters a command
+string — in the session's cwd, stdin from /dev/null, outside the sandbox,
+with a 30-second timeout, with tinyhand's environment plus:
+
+| Variable | Value |
+| :--------------------- | :------------------------------------------------------------------------------------------------- |
+| `TINYHAND_CWD` | the session's cwd |
+| `TINYHAND_SESSION_DIR` | the session's own folder, created before the script runs |
+| `TINYHAND_MODE` | `cli` or `acp` |
+| `TINYHAND_CLIENT` | the ACP client's `clientInfo.name`, empty in the CLI or when absent |
+| `TINYHAND_MODEL` | the model id in use |
+| `TINYHAND_MCP_SERVERS` | `session/new`'s `mcpServers` array, as compact JSON exactly as received (`[]` in the CLI or when absent) |
+| `TINYHAND_ENV_FILE` | `<session dir>/session.env`, created empty before the script runs |
+
+These variables are set for the script only; none of them reaches the
+commands the model runs.
+
+Two outputs:
+
+- **Text**: its stdout goes into the first user message through the
+  `{session_start}` placeholder, verbatim, with "\n" added when it does
+  not end in one; output that is empty or only whitespace gives "". A
+  template from `environment_file` without `{session_start}` gets no
+  text.
+- **Variables**: after the script exits, tinyhand reads `session.env`.
+  Each non-empty line must be `NAME=value`, NAME matching
+  `[A-Za-z_][A-Za-z0-9_]*`, the value the rest of the line taken
+  literally (no quotes, no expansion); any other line fails the session
+  start, naming the line number. The variables are added to the
+  environment of every command the model runs in that session (bash
+  tool, background commands, mcp-cli calls), and the built-in mcp-cli
+  line check sees them — a script that sets `MCP_CONFIG_PATH` turns the
+  line on. On resume tinyhand reads `session.env` from the session
+  folder again, so a resumed session keeps them; the script is not
+  re-run. No names are refused.
+
+The script's stderr goes to tinyhand's stderr. A non-zero exit, the
+timeout, or a script that cannot be started fails the session start with
+an error naming the script and including the end of its stderr (in ACP,
+`session/new` returns that error).
+
+Example — turning T3's `mcpServers` into an mcp-cli config:
+
+```bash
+if [ "${TINYHAND_MCP_SERVERS:-[]}" != "[]" ]; then
+  cfg="$TINYHAND_SESSION_DIR/mcp_servers.json"
+  jq '{mcpServers: (map({(.name): (if .command then {command, args, env: ((.env // []) | map({(.name): .value}) | add // {})} else {url} end)}) | add)}' \
+     <<<"$TINYHAND_MCP_SERVERS" > "$cfg"
+  echo "MCP_CONFIG_PATH=$cfg" >> "$TINYHAND_ENV_FILE"
+  echo "mcp servers from ${TINYHAND_CLIENT:-the client}: $(jq -r 'map(.name) | join(", ")' <<<"$TINYHAND_MCP_SERVERS")"
+fi
+```
+
+**Risk**: the script runs unsandboxed with your rights; variables it sets
+apply to every command the model runs, and some change what runs
+(`BASH_ENV`, `LD_PRELOAD`, `PATH` and the like), so never write a value
+you did not produce into `session.env`, and quote every variable in the
+script; what it prints is read by the model, so text from the client
+(server names) can carry instructions; `TINYHAND_MCP_SERVERS` may hold
+tokens, and a config file written from it puts them on disk in the
+session folder. Run tinyhand privately, in an environment you control.
 
 ### Sandboxing
 
