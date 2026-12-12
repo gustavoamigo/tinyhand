@@ -164,6 +164,74 @@ pub fn finish_length_response(text: &str) -> Value {
     json!({ "choices": [ { "message": { "role": "assistant", "content": text }, "finish_reason": "length" } ] })
 }
 
+/// Canned bash tool-call response with a reported prompt size (openai
+/// wire: `usage.prompt_tokens`).
+pub fn bash_response_with_usage(id: &str, command: &str, prompt_tokens: u64) -> Value {
+    json!({
+        "choices": [ { "message": {
+            "role": "assistant", "content": null,
+            "tool_calls": [ {
+                "id": id, "type": "function",
+                "function": { "name": "bash", "arguments": json!({ "command": command }).to_string() }
+            } ]
+        } } ],
+        "usage": { "prompt_tokens": prompt_tokens }
+    })
+}
+
+/// Canned anthropic text reply with the usage fields the anthropic wire
+/// reports (`input_tokens` + `cache_creation_input_tokens` +
+/// `cache_read_input_tokens`).
+pub fn anthropic_text_response(text: &str, input_tokens: u64, cache_creation: u64, cache_read: u64) -> Value {
+    json!({
+        "content": [ { "type": "text", "text": text } ],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": input_tokens,
+            "cache_creation_input_tokens": cache_creation,
+            "cache_read_input_tokens": cache_read
+        }
+    })
+}
+
+/// Canned anthropic bash tool-call reply with the usage fields the
+/// anthropic wire reports.
+pub fn anthropic_bash_response(
+    id: &str,
+    command: &str,
+    input_tokens: u64,
+    cache_creation: u64,
+    cache_read: u64,
+) -> Value {
+    json!({
+        "content": [ { "type": "tool_use", "id": id, "name": "bash", "input": { "command": command } } ],
+        "stop_reason": "tool_use",
+        "usage": {
+            "input_tokens": input_tokens,
+            "cache_creation_input_tokens": cache_creation,
+            "cache_read_input_tokens": cache_read
+        }
+    })
+}
+
+/// A canned HTTP 400 context overflow in the openai wire's shape: the
+/// error code `context_length_exceeded`.
+pub fn context_overflow_status(message: &str) -> Canned {
+    Canned::Status {
+        code: 400,
+        body: json!({
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "context_length_exceeded"
+            }
+        })
+        .to_string(),
+        retry_after: None,
+    }
+}
+
 /// Canned assistant reply with reasoning_content and a bash tool call.
 pub fn reasoning_bash_response(id: &str, command: &str, reasoning: &str) -> Value {
     json!({

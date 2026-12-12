@@ -1,0 +1,281 @@
+//! Compaction trigger and overflow-recovery tests against the recording
+//! mock provider: the prompt sizes the provider reports drive the trigger,
+//! the character estimate is the fallback, and a context overflow is
+//! recovered from by compacting and retrying once.
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+use common::{bash_response, text_response, write_config};
+use serde_json::json;
+
+const COMPACT_SYSTEM: &str = include_str!("../prompts/compaction/system.md");
+const COMPACT_PREFIX: &str = include_str!("../prompts/compaction/prefix.md");
+
+fn tinyhand_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_tinyhand")
+}
+
+fn run_cli(cwd: &Path, config: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(tinyhand_bin())
+        .args(args)
+        .current_dir(cwd)
+        .env("TINYHAND_CONFIG", config)
+        .env("HOME", cwd)
+        .env_remove("TINYHAND_MODEL")
+        .output()
+        .unwrap()
+}
+
+fn tmpdir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("th-compact-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn session_file(dir: &Path) -> std::path::PathBuf {
+    std::fs::read_dir(dir.join(".tinyhand/sessions"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.extension().map(|x| x == "jsonl").unwrap_or(false))
+        .expect("no session file")
+}
+
+#[test]
+fn reported_usage_above_the_threshold_triggers_compaction() {
+    // The provider reports 100,000 prompt tokens — far above the 50,000
+    // threshold — while the character estimate of the whole context stays
+    // far below it. The reported usage must trigger the compaction.
+    let dir = tmpdir("usage-trigger");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        // The summary request.
+        text_response("The user asked for a task; early progress: none."),
+        // The real request after compaction.
+        text_response("all done"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("all done"));
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3, "the reported usage must trigger compaction: {reqs:?}");
+    // Request 2 is the summary request; request 3 starts with the summary.
+    assert_eq!(reqs[1]["messages"][0]["content"], COMPACT_SYSTEM);
+    assert!(reqs[1].get("tools").is_none(), "the summary request carries no tools");
+    let msgs = reqs[2]["messages"].as_array().unwrap();
+    assert!(
+        msgs[1]["content"].as_str().unwrap().starts_with(COMPACT_PREFIX),
+        "{msgs:?}"
+    );
+    // The transcript was rewritten and the original archived.
+    let session = session_file(&dir);
+    assert!(common::read_jsonl(&session)
+        .iter()
+        .any(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").starts_with(COMPACT_PREFIX)));
+    assert!(session.with_extension("").join("compaction-0001.json").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chars_estimate_does_not_trigger_on_the_same_case() {
+    // The same setup with compaction.estimate "chars": the character
+    // estimate stays below the threshold, so nothing is compacted even
+    // though the provider reported 100,000 prompt tokens.
+    let dir = tmpdir("chars-no-trigger");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        text_response("all done"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10, "estimate": "chars" });
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("all done"));
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2, "the character estimate alone must not trigger: {reqs:?}");
+    for req in &reqs {
+        let msgs = req["messages"].as_array().unwrap();
+        assert!(
+            !msgs.iter().any(|m| m["content"].as_str().unwrap_or("").starts_with(COMPACT_PREFIX)),
+            "no summary may appear: {req:?}"
+        );
+    }
+    let session = session_file(&dir);
+    assert!(!session.with_extension("").join("compaction-0001.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn messages_added_after_the_last_usage_are_counted_by_estimate() {
+    // The provider reports 5,000 prompt tokens — below the 12,000
+    // threshold on its own. The 40,000-character tool result added since
+    // must push the estimate (reported size + estimate of the messages
+    // added) over the threshold.
+    let dir = tmpdir("usage-added");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "head -c 40000 /dev/zero | tr '\\0' 'x'", 5_000),
+        text_response("The user asked for a task; early progress: none."),
+        text_response("all done"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 12_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("all done"));
+
+    let reqs = mock.requests();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "the messages added since the report must be counted by estimate: {reqs:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn without_usage_the_estimate_alone_decides() {
+    // The mock reports no usage at all: the trigger falls back to the
+    // character estimate, which passes the 8,000 threshold once the big
+    // tool result is in context (the first request stays below it).
+    let dir = tmpdir("no-usage-fallback");
+    let mock = common::MockProvider::start(vec![
+        bash_response("c1", "head -c 40000 /dev/zero | tr '\\0' 'x'"),
+        text_response("The user asked for a task; early progress: none."),
+        text_response("all done"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 8_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("all done"));
+
+    let reqs = mock.requests();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "without usage the character estimate must decide: {reqs:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_context_overflow_compacts_and_retries_once() {
+    // The second request fails with a context overflow. The threshold is
+    // never reached, so the compaction happens because of the overflow:
+    // one summary request, then the retry with the compacted context.
+    let dir = tmpdir("overflow-retry");
+    let mock = common::MockProvider::start_with(vec![
+        bash_response("c1", "echo hi").into(),
+        common::context_overflow_status(
+            "This model's maximum context length is 100000 tokens. However, your messages resulted in 120000 tokens.",
+        ),
+        // The summary request for the recovery compaction.
+        text_response("The user asked for a task; early progress: none.").into(),
+        // The retry with the compacted context succeeds.
+        text_response("all done").into(),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("all done"));
+
+    let reqs = mock.requests();
+    assert_eq!(
+        reqs.len(),
+        4,
+        "the overflow must lead to exactly one compaction and one retry: {reqs:?}"
+    );
+    // Request 3 is the summary request; request 4 starts with the summary.
+    assert_eq!(reqs[2]["messages"][0]["content"], COMPACT_SYSTEM);
+    assert!(reqs[2].get("tools").is_none());
+    let msgs = reqs[3]["messages"].as_array().unwrap();
+    assert!(
+        msgs[1]["content"].as_str().unwrap().starts_with(COMPACT_PREFIX),
+        "{msgs:?}"
+    );
+    let session = session_file(&dir);
+    assert!(session.with_extension("").join("compaction-0001.json").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_second_overflow_returns_the_original_error() {
+    // The retry after the recovery compaction overflows again: the run
+    // fails with the provider's original error, not the second one.
+    let dir = tmpdir("overflow-twice");
+    let mock = common::MockProvider::start_with(vec![
+        bash_response("c1", "echo hi").into(),
+        common::context_overflow_status("ORIGINAL-OVERFLOW-MARKER: the maximum context length is 100000 tokens"),
+        text_response("The user asked for a task; early progress: none.").into(),
+        common::Canned::Status {
+            code: 400,
+            body: r#"{"type": "error", "error": {"type": "invalid_request_error", "message": "SECOND-OVERFLOW-MARKER: prompt is too long: 999999 tokens > 262144 maximum"}}"#.into(),
+            retry_after: None,
+        },
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ORIGINAL-OVERFLOW-MARKER"), "{stderr}");
+    assert!(stderr.contains("provider returned HTTP 400"), "{stderr}");
+    assert!(!stderr.contains("SECOND-OVERFLOW-MARKER"), "{stderr}");
+    // One compaction happened before the retry.
+    assert_eq!(mock.requests().len(), 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn anthropic_usage_fields_are_summed() {
+    // On the anthropic wire the reported prompt size is input_tokens +
+    // cache_creation_input_tokens + cache_read_input_tokens: 3,000 +
+    // 4,000 + 3,000 = 10,000, above the 5,000 threshold even though
+    // input_tokens alone is not.
+    let dir = tmpdir("anthropic-usage");
+    let mock = common::MockProvider::start(vec![
+        common::anthropic_bash_response("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 3_000, 4_000, 3_000),
+        common::anthropic_text_response("The user asked for a task; early progress: none.", 0, 0, 0),
+        common::anthropic_text_response("all done", 0, 0, 0),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["providers"]["mock"]["wire"] = json!("anthropic");
+    cfg["compaction"] = json!({ "threshold_tokens": 5_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["do the task"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("all done"));
+
+    let reqs = mock.requests();
+    assert_eq!(
+        reqs.len(),
+        3,
+        "the summed usage (10,000) must trigger compaction: {reqs:?}"
+    );
+    // On the anthropic wire the system prompt is lifted out of the
+    // messages: the summary request carries it as a top-level field.
+    assert_eq!(reqs[1]["system"], COMPACT_SYSTEM);
+    assert!(reqs[1].get("tools").is_none());
+    // The request after compaction starts with the summary.
+    let msgs = reqs[2]["messages"].as_array().unwrap();
+    assert!(
+        msgs[0]["content"].as_str().unwrap().starts_with(COMPACT_PREFIX),
+        "{msgs:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

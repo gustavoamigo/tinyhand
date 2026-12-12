@@ -138,12 +138,26 @@ after `timeout_s` (default 120 s), and results are cut in the middle at
 the rest.
 
 Context is compacted automatically (Freehand's compaction, ported): when
-the estimated context passes `context_window - 16,384` (or
+the context passes `context_window - 16,384` (or
 `compaction.threshold_tokens` when set), the older part is summarised
 (the newest 20,000 tokens stay verbatim, reasoning is dropped and tool
 results cut to 2,000 chars in the summary input), the original transcript
 is archived next to the session file, and the summary replaces the older
 messages. Set `compaction.enabled: false` to turn it off.
+
+The context size is measured with the prompt sizes the provider reports:
+`usage.prompt_tokens` on the openai wire, and `usage.input_tokens` +
+`cache_creation_input_tokens` + `cache_read_input_tokens` on the
+anthropic wire. The next request is estimated as the last reported size
+plus the character estimate of the messages added since; the character
+estimate alone decides when no usage is known (the first request, a
+provider that reports none, or right after a compaction). Set
+`compaction.estimate: "chars"` to decide on the character estimate alone
+(Freehand's measure). A request that still fails with a context overflow
+(HTTP 400 with code `context_length_exceeded`, or a message saying the
+request exceeds the context window) is recovered from: the harness
+compacts regardless of the threshold and retries the request once; a
+second overflow fails with the provider's original error.
 
 Sub-agents are just `tinyhand "<subtask>"` (optionally `-m qwen`) invoked
 from `bash`.

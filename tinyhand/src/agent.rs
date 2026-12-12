@@ -194,6 +194,11 @@ pub struct ParsedTurn {
     pub calls: Vec<ToolCall>,
     /// finish_reason "length" (openai) / stop_reason "max_tokens" (anthropic).
     pub cut_off: bool,
+    /// The prompt size the provider reported for the request, in tokens
+    /// (openai: `usage.prompt_tokens`; anthropic: `usage.input_tokens` +
+    /// `cache_creation_input_tokens` + `cache_read_input_tokens`). `None`
+    /// when the provider sent no usage.
+    pub prompt_tokens: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -877,6 +882,7 @@ pub fn parse_openai_response(v: &Value) -> Result<ParsedTurn, String> {
         reasoning,
         calls,
         cut_off: choice["finish_reason"].as_str() == Some("length"),
+        prompt_tokens: v["usage"]["prompt_tokens"].as_u64(),
     })
 }
 
@@ -1013,11 +1019,20 @@ pub fn parse_anthropic_response(v: &Value) -> Result<ParsedTurn, String> {
             _ => {}
         }
     }
+    // The full input the provider counted: uncached, cache writes and
+    // cache reads. None when the response carries no usage at all.
+    let mut prompt_tokens = None;
+    for key in ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"] {
+        if let Some(n) = v["usage"][key].as_u64() {
+            prompt_tokens = Some(prompt_tokens.unwrap_or(0u64).saturating_add(n));
+        }
+    }
     Ok(ParsedTurn {
         text,
         reasoning: None,
         calls,
         cut_off: v["stop_reason"].as_str() == Some("max_tokens"),
+        prompt_tokens,
     })
 }
 
@@ -1657,6 +1672,44 @@ pub fn prepare(items: &[Message], keep_tokens: usize) -> Option<Prepared> {
 }
 
 // ---------------------------------------------------------------------------
+// Request failures
+// ---------------------------------------------------------------------------
+
+/// One failed HTTP round-trip: `retryable` follows the retry policy
+/// (connection errors, 429, 5xx), `retry_after` the server's Retry-After
+/// when it sent one, and `overflow` marks a context-length rejection
+/// (HTTP 400) the agent loop can recover from by compacting.
+struct SendFailure {
+    retryable: bool,
+    message: String,
+    retry_after: Option<f64>,
+    overflow: bool,
+}
+
+/// A model request that failed: the provider's error text, and whether it
+/// was a context overflow — the one failure the agent loop recovers from
+/// by compacting and retrying once.
+struct RequestFailure {
+    message: String,
+    overflow: bool,
+}
+
+/// True when a provider error body describes a context overflow: the error
+/// code `context_length_exceeded` (the openai wire's), or a message that
+/// says the request exceeds the context window or is too long for it (the
+/// shapes the anthropic wire and gateways return).
+fn is_context_overflow(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    if lower.contains("context_length_exceeded") {
+        return true;
+    }
+    lower.contains("exceeds the context window")
+        || lower.contains("too long for")
+        || lower.contains("prompt is too long")
+        || lower.contains("maximum context length")
+}
+
+// ---------------------------------------------------------------------------
 // The agent loop
 // ---------------------------------------------------------------------------
 
@@ -1691,6 +1744,13 @@ pub struct Agent {
     pub session_start_text: Option<String>,
     /// The session's env-file variables, added to every command this run.
     session_env: Vec<(String, String)>,
+    /// The prompt size the provider last reported, with the number of
+    /// context messages it covered: the next request is estimated as that
+    /// size plus the character estimate of the messages added since.
+    /// `None` until a response reports usage (the first request, a
+    /// provider that reports none) and right after a compaction, until the
+    /// next response.
+    last_usage: Option<(u64, usize)>,
     cancel: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<ChildPid>>>,
     bash_calls: usize,
@@ -1709,6 +1769,7 @@ impl Agent {
             mcp_servers_json: "[]".into(),
             session_start_text: None,
             session_env: Vec::new(),
+            last_usage: None,
             cancel: Arc::new(AtomicBool::new(false)),
             child_slot: Arc::new(Mutex::new(None)),
             bash_calls: 0,
@@ -1782,9 +1843,8 @@ impl Agent {
         std::time::Duration::from_secs(self.config.request_timeout_s.unwrap_or(DEFAULT_REQUEST_TIMEOUT_S))
     }
 
-    /// One HTTP round-trip. The error tuple is (retryable, message,
-    /// Retry-After seconds when the server sent one).
-    fn send_once(&self, body: &Value) -> Result<Value, (bool, String, Option<f64>)> {
+    /// One HTTP round-trip.
+    fn send_once(&self, body: &Value) -> Result<Value, SendFailure> {
         let agent = ureq::Agent::config_builder()
             .timeout_global(Some(self.request_timeout()))
             .http_status_as_error(false)
@@ -1805,13 +1865,25 @@ impl Agent {
             Ok(r) => r,
             Err(e) => {
                 // Transport-level failure: the connection, not the service.
-                return Err((true, format!("provider request failed: {e}"), None));
+                return Err(SendFailure {
+                    retryable: true,
+                    message: format!("provider request failed: {e}"),
+                    retry_after: None,
+                    overflow: false,
+                });
             }
         };
         let status = resp.status().as_u16();
         let text = match resp.body_mut().read_to_string() {
             Ok(t) => t,
-            Err(e) => return Err((false, format!("cannot read provider response: {e}"), None)),
+            Err(e) => {
+                return Err(SendFailure {
+                    retryable: false,
+                    message: format!("cannot read provider response: {e}"),
+                    retry_after: None,
+                    overflow: false,
+                });
+            }
         };
         if status == 429 || status >= 500 {
             let retry_after = resp
@@ -1819,19 +1891,36 @@ impl Agent {
                 .get("retry-after")
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<f64>().ok());
-            return Err((true, format!("provider returned HTTP {status}: {text}"), retry_after));
+            return Err(SendFailure {
+                retryable: true,
+                message: format!("provider returned HTTP {status}: {text}"),
+                retry_after,
+                overflow: false,
+            });
         }
         if !(200..300).contains(&status) {
-            return Err((false, format!("provider returned HTTP {status}: {text}"), None));
+            return Err(SendFailure {
+                retryable: false,
+                message: format!("provider returned HTTP {status}: {text}"),
+                retry_after: None,
+                // A context overflow is not retried on its own: the agent
+                // loop compacts and retries the request once, or lets the
+                // provider's error stand.
+                overflow: status == 400 && is_context_overflow(&text),
+            });
         }
-        let v: Value =
-            serde_json::from_str(&text).map_err(|e| (false, format!("invalid provider JSON: {e}"), None))?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| SendFailure {
+            retryable: false,
+            message: format!("invalid provider JSON: {e}"),
+            retry_after: None,
+            overflow: false,
+        })?;
         Ok(v)
     }
 
     /// One LLM round-trip with Freehand's retry policy: 4 retries on
     /// connection errors, 429 and 5xx, with backoff.
-    fn request_turn(&self, messages: &[Message]) -> Result<ParsedTurn, String> {
+    fn request_turn(&self, messages: &[Message]) -> Result<ParsedTurn, RequestFailure> {
         let tools = self.tools();
         let (body, parse): (Value, fn(&Value) -> Result<ParsedTurn, String>) = match self.model.wire {
             Wire::Openai => (
@@ -1843,16 +1932,16 @@ impl Agent {
         let mut attempt = 0u32;
         loop {
             match self.send_once(&body) {
-                Ok(v) => return parse(&v),
-                Err((retryable, msg, retry_after)) => {
-                    if !retryable || attempt >= REQUEST_MAX_RETRIES {
-                        return Err(msg);
+                Ok(v) => return parse(&v).map_err(|e| RequestFailure { message: e, overflow: false }),
+                Err(f) => {
+                    if !f.retryable || attempt >= REQUEST_MAX_RETRIES {
+                        return Err(RequestFailure { message: f.message, overflow: f.overflow });
                     }
                     // Freehand's policy: Retry-After when given, otherwise
                     // exponential backoff (connection problems from 5 s).
-                    let wait = match retry_after {
+                    let wait = match f.retry_after {
                         Some(r) => r,
-                        None if msg.starts_with("provider request failed") => {
+                        None if f.message.starts_with("provider request failed") => {
                             (CONNECTION_RETRY_DELAY_S * 2f64.powi((attempt.min(4)) as i32)).min(60.0)
                         }
                         None => 0.2 * 2f64.powi(attempt as i32) * jitter(),
@@ -1925,8 +2014,42 @@ impl Agent {
             // Automatic compaction (Freehand's): before every model call.
             if let Some(replaced) = self.maybe_compact(&messages) {
                 messages = replaced;
+                // The replaced context has no usage baseline until the
+                // next response reports one.
+                self.last_usage = None;
             }
-            let parsed = self.request_turn(&messages)?;
+            // A context overflow is the one model failure recovered from:
+            // compact regardless of the threshold and retry the request
+            // once. Anything else — and a second overflow — stands as the
+            // provider's error.
+            let parsed = match self.request_turn(&messages) {
+                Ok(parsed) => parsed,
+                Err(failure) if failure.overflow && self.compaction_enabled() => {
+                    match self.compact(&messages) {
+                        Some(replaced) => {
+                            messages = replaced;
+                            self.last_usage = None;
+                            match self.request_turn(&messages) {
+                                Ok(parsed) => parsed,
+                                // The retry overflows again: the original
+                                // error stands.
+                                Err(retry) if retry.overflow => return Err(failure.message),
+                                Err(retry) => return Err(retry.message),
+                            }
+                        }
+                        // Compaction cannot produce a smaller context: the
+                        // original error stands.
+                        None => return Err(failure.message),
+                    }
+                }
+                Err(failure) => return Err(failure.message),
+            };
+            // The reported prompt size covers exactly the messages sent;
+            // the next request is estimated from it plus what is added
+            // since.
+            if let Some(tokens) = parsed.prompt_tokens {
+                self.last_usage = Some((tokens, messages.len()));
+            }
 
             // An empty reply is retried, without adding anything to context.
             if parsed.text.is_none() && parsed.calls.is_empty() {
@@ -2090,31 +2213,80 @@ impl Agent {
         }
     }
 
+    /// Whether automatic compaction is on (the default).
+    fn compaction_enabled(&self) -> bool {
+        self.config.compaction.as_ref().and_then(|c| c.enabled).unwrap_or(true)
+    }
+
+    /// The `compaction.estimate` setting: "chars" keeps Freehand's pure
+    /// character estimate for the trigger; anything else — "usage", the
+    /// default — measures with the prompt sizes the provider reports.
+    fn estimate_from_usage(&self) -> bool {
+        !matches!(
+            self.config.compaction.as_ref().and_then(|c| c.estimate.as_deref()),
+            Some("chars")
+        )
+    }
+
+    /// The token size of the next request, for the compaction threshold:
+    /// with the "usage" estimate, the last provider-reported prompt size
+    /// plus the character estimate of the messages added since it — the
+    /// full estimate when no usage is known (the first request, a provider
+    /// that reports none, or right after a compaction); "chars" is always
+    /// the full estimate.
+    fn context_estimate(&self, messages: &[Message]) -> u64 {
+        let full = self.full_estimate(messages);
+        if !self.estimate_from_usage() {
+            return full;
+        }
+        match self.last_usage {
+            Some((tokens, covered)) if messages.len() >= covered => {
+                let added: u64 = messages[covered..].iter().map(|m| estimate_message(m) as u64).sum();
+                tokens.saturating_add(added)
+            }
+            _ => full,
+        }
+    }
+
+    /// The full character estimate of a request: system prompt, tools, and
+    /// every message.
+    fn full_estimate(&self, messages: &[Message]) -> u64 {
+        let Some((system, items)) = messages.split_first() else {
+            return 0;
+        };
+        estimate(&serde_json::to_value(system.content.clone()).unwrap()) as u64
+            + estimate(&Value::Array(self.tools().to_vec())) as u64
+            + estimate(&serde_json::to_value(items).unwrap()) as u64
+    }
+
     /// Automatic compaction, when enabled and over the threshold. Returns
     /// the replacement message list (system + summary + kept), or None when
     /// compaction is off, not due, or could not produce a smaller context.
     fn maybe_compact(&self, messages: &[Message]) -> Option<Vec<Message>> {
-        let enabled = self.config.compaction.as_ref().and_then(|c| c.enabled).unwrap_or(true);
-        if !enabled {
+        if !self.compaction_enabled() {
             return None;
         }
         let reserve = self.config.compaction.as_ref().and_then(|c| c.reserve_tokens).unwrap_or(16384);
-        let keep_recent = self.config.compaction.as_ref().and_then(|c| c.keep_recent_tokens).unwrap_or(20000);
         let threshold = self.config.compaction.as_ref().and_then(|c| c.threshold_tokens);
-        let (system, items) = messages.split_first()?;
-        let tools = self.tools();
-        let before = estimate(&serde_json::to_value(system.content.clone()).unwrap())
-            + estimate(&Value::Array(tools.clone()))
-            + estimate(&serde_json::to_value(items).unwrap());
         let limit = match (self.model.context_window, threshold) {
             (Some(w), Some(t)) => Some(w.saturating_sub(reserve).min(t).max(1)),
             (Some(w), None) => Some(w.saturating_sub(reserve).max(1)),
             (None, Some(t)) => Some(t.max(1)),
             (None, None) => return None,
         }?;
-        if (before as u64) <= limit {
+        if self.context_estimate(messages) <= limit {
             return None;
         }
+        self.compact(messages)
+    }
+
+    /// The compaction work itself: summarize the older part, keep the rest
+    /// verbatim, archive the original transcript and rewrite the session.
+    /// `None` when a summary request fails (a summary request that
+    /// overflows is not retried) or the result would not be smaller.
+    fn compact(&self, messages: &[Message]) -> Option<Vec<Message>> {
+        let (system, items) = messages.split_first()?;
+        let keep_recent = self.config.compaction.as_ref().and_then(|c| c.keep_recent_tokens).unwrap_or(20000);
         let prepared = prepare(items, keep_recent as usize)?;
         // Summarize the older part; the retained messages stay verbatim.
         let mut parts: Vec<String> = Vec::new();
@@ -2206,8 +2378,10 @@ impl Agent {
         }
     }
 
-    /// A model call for a summary: no tools, capped output.
-    fn request_turn_with_cap(&self, messages: &[Message], cap: u64) -> Result<ParsedTurn, String> {
+    /// A model call for a summary: no tools, capped output. A summary
+    /// request that overflows is not retried: the error stands and the
+    /// compaction gives up.
+    fn request_turn_with_cap(&self, messages: &[Message], cap: u64) -> Result<ParsedTurn, RequestFailure> {
         let mut model = self.model.clone();
         model.max_output_tokens = Some(cap);
         let (body, parse): (Value, fn(&Value) -> Result<ParsedTurn, String>) = match model.wire {
@@ -2217,12 +2391,12 @@ impl Agent {
         let mut attempt = 0u32;
         loop {
             match self.send_once(&body) {
-                Ok(v) => return parse(&v),
-                Err((retryable, msg, retry_after)) => {
-                    if !retryable || attempt >= REQUEST_MAX_RETRIES {
-                        return Err(msg);
+                Ok(v) => return parse(&v).map_err(|e| RequestFailure { message: e, overflow: false }),
+                Err(f) => {
+                    if !f.retryable || attempt >= REQUEST_MAX_RETRIES {
+                        return Err(RequestFailure { message: f.message, overflow: f.overflow });
                     }
-                    let wait = retry_after.unwrap_or_else(|| 0.2 * 2f64.powi(attempt as i32) * jitter());
+                    let wait = f.retry_after.unwrap_or_else(|| 0.2 * 2f64.powi(attempt as i32) * jitter());
                     std::thread::sleep(std::time::Duration::from_secs_f64(wait));
                     attempt += 1;
                 }
@@ -3074,6 +3248,87 @@ mod tests {
         let p = compaction_prompt(&items, "prev", true);
         assert!(p.contains("<previous-summary>\nprev\n</previous-summary>"), "{p}");
         assert!(p.ends_with(COMPACT_SPLIT_FORMAT), "{p}");
+    }
+
+    #[test]
+    fn context_overflow_detection_covers_the_provider_shapes() {
+        // The openai wire's error code.
+        assert!(is_context_overflow(
+            r#"{"error": {"message": "This model's maximum context length is 4097 tokens.", "code": "context_length_exceeded"}}"#
+        ));
+        // The anthropic wire's message, without a code.
+        assert!(is_context_overflow(
+            r#"{"error": {"message": "prompt is too long: 262292 tokens > 262144 maximum"}}"#
+        ));
+        // Gateway messages saying the window is exceeded or the request
+        // is too long for it.
+        assert!(is_context_overflow("Request exceeds the context window of 262144 tokens"));
+        assert!(is_context_overflow("the request is too long for the model's context window"));
+        // Anything else is not an overflow.
+        assert!(!is_context_overflow(r#"{"error": {"message": "rate limit reached"}}"#));
+        assert!(!is_context_overflow("bad request"));
+    }
+
+    #[test]
+    fn usage_fields_become_the_reported_prompt_size() {
+        // openai: usage.prompt_tokens.
+        let v = json!({
+            "choices": [{ "message": { "role": "assistant", "content": "hi" } }],
+            "usage": { "prompt_tokens": 2621 }
+        });
+        assert_eq!(parse_openai_response(&v).unwrap().prompt_tokens, Some(2621));
+        // anthropic: input_tokens + cache_creation + cache_read.
+        let v = json!({
+            "content": [ { "type": "text", "text": "hi" } ],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 500, "cache_read_input_tokens": 300 }
+        });
+        assert_eq!(parse_anthropic_response(&v).unwrap().prompt_tokens, Some(1800));
+        // No usage at all: nothing reported.
+        let v = json!({ "choices": [{ "message": { "role": "assistant", "content": "hi" } }] });
+        assert_eq!(parse_openai_response(&v).unwrap().prompt_tokens, None);
+        let v = json!({ "content": [ { "type": "text", "text": "hi" } ], "stop_reason": "end_turn" });
+        assert_eq!(parse_anthropic_response(&v).unwrap().prompt_tokens, None);
+    }
+
+    #[test]
+    fn context_estimate_uses_the_last_reported_prompt_size() {
+        let dir = temp_dir("usage-estimate");
+        let model = ResolvedModel {
+            alias: "m".into(), model_id: "mock".into(), wire: Wire::Openai,
+            url: "u".into(), api_key: None, reasoning_effort: None,
+            max_output_tokens: None, context_window: None, send_reasoning: None,
+        };
+        let mut cfg = Config::default();
+        cfg.compaction = Some(Default::default());
+        let mut agent = Agent::new(cfg, model, dir.join("s.jsonl"), dir.clone());
+        let msgs = vec![
+            Message::system("sys"),
+            Message::user("hello"),
+            Message::assistant(None, None),
+        ];
+        // No usage known: the full character estimate.
+        let full = agent.context_estimate(&msgs);
+        assert!(full > 0);
+        // A report covering the first two messages adds only the estimate
+        // of the message added since.
+        agent.last_usage = Some((1_000, 2));
+        assert_eq!(agent.context_estimate(&msgs), 1_000 + estimate_message(&msgs[2]) as u64);
+        // A report covering fewer messages counts the whole added tail.
+        agent.last_usage = Some((1_000, 1));
+        assert_eq!(
+            agent.context_estimate(&msgs),
+            1_000 + estimate_message(&msgs[1]) as u64 + estimate_message(&msgs[2]) as u64
+        );
+        // A stale report (the context shrank under it, e.g. after a
+        // compaction) falls back to the full estimate.
+        agent.last_usage = Some((1_000, 10));
+        assert_eq!(agent.context_estimate(&msgs), full);
+        // "chars" always takes the full estimate.
+        agent.config.compaction.as_mut().unwrap().estimate = Some("chars".into());
+        agent.last_usage = Some((1_000, 2));
+        assert_eq!(agent.context_estimate(&msgs), full);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

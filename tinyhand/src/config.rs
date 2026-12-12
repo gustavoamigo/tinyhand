@@ -59,6 +59,12 @@ pub struct CompactionConfig {
     pub reserve_tokens: Option<u64>,
     #[serde(default)]
     pub keep_recent_tokens: Option<u64>,
+    /// How the trigger measures the context: "usage" (default) measures
+    /// with the prompt sizes the provider reports, "chars" is the pure
+    /// character estimate (Freehand's). Overflow recovery applies with
+    /// both.
+    #[serde(default)]
+    pub estimate: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
