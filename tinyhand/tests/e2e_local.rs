@@ -154,17 +154,20 @@ fn e2e_view_image_sends_the_image_to_the_model() {
         .unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let msgs = common::read_jsonl(&dir.join("session.jsonl"));
-    let tool = msgs
+    // The model may run other tools (ls) before view_image, and may name
+    // shot.png by a relative or absolute path, so the view_image result is
+    // found among all tool messages: an "Attached:" result naming the file.
+    let view_idx = msgs
         .iter()
-        .find(|m| m["role"] == "tool")
-        .unwrap_or_else(|| panic!("no tool message: {msgs:?}"));
+        .position(|m| {
+            let content = m["content"].as_str().unwrap_or("");
+            m["role"] == "tool" && content.starts_with("Attached:") && content.contains("shot.png")
+        })
+        .unwrap_or_else(|| panic!("view_image did not run: {msgs:?}"));
+    // The image itself reached the model in the user message that follows the
+    // tool results, as a data URL.
     assert!(
-        tool["content"].as_str().unwrap_or("").starts_with("Attached: shot.png"),
-        "view_image did not run: {tool}"
-    );
-    // The image itself reached the model as a user message with a data URL.
-    assert!(
-        msgs.iter().any(|m| m["role"] == "user"
+        msgs[view_idx + 1..].iter().any(|m| m["role"] == "user"
             && m["content"].as_array().map(|parts| parts.iter().any(|p| {
                 p["type"] == "image" && p["data"].is_string()
             })).unwrap_or(false)),
