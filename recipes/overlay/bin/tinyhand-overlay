@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# tinyhand-overlay: run tinyhand on a private copy-on-write view of the repository.
+#
+#   tinyhand-overlay <name> [tinyhand args...]
+#
+# Run it from inside the repository (any subfolder). tinyhand sees the repository
+# at its usual path, with every uncommitted and ignored file, but all writes land
+# in the layer for <name>; the real repository is never written during the run.
+# Nothing inside can unmount the overlay: tinyhand runs in a nested user namespace
+# with no privileges over the mounts.
+#
+#   ${TINYHAND_OVERLAY_HOME:-~/.local/share/tinyhand-overlay}/<name>/
+#     up/ work/   the overlay layer (every change the session made)
+#     sessions/   mounted at <repo>/.tinyhand/sessions, so transcripts are kept
+#                 outside the layer and ACP session/list and session/load work
+#     repo        the repository this name belongs to
+#
+# The same <name> again resumes the same layer. When tinyhand exits, commits the
+# session made are fetched into the real repository as branch tinyhand/<name>
+# (never forced). Uncommitted changes stay in the layer.
+#
+# TINYHAND_BIN picks the tinyhand binary (default: tinyhand on PATH).
+# Linux only: needs unprivileged user namespaces, overlayfs and util-linux.
+# Delete a layer with: chmod -R u+rwx <dir> && rm -rf <dir>  (overlay leaves work/work mode 000)
+set -euo pipefail
+
+die() { echo "tinyhand-overlay: $*" >&2; exit 1; }
+
+# --- inside the outer namespace (mapped root): mount, then drop to the user ---
+if [[ "${1:-}" == "__mount" ]]; then
+  shift
+  repo=$TH_OVL_REPO state=$TH_OVL_STATE
+  mount -t overlay overlay \
+    -o "userxattr,lowerdir=$repo,upperdir=$state/up,workdir=$state/work" "$repo" \
+    || die "cannot mount the overlay on $repo"
+  mkdir -p "$repo/.tinyhand/sessions"
+  mount --bind "$state/sessions" "$repo/.tinyhand/sessions" \
+    || die "cannot mount the sessions folder"
+  # cd after the mounts, so the working folder is the merged view.
+  exec unshare --user --map-user="$TH_OVL_UID" --map-group="$TH_OVL_GID" -- \
+    bash -c 'cd "$1" && shift && exec "$@"' _ "$TH_OVL_CWD" "$TH_OVL_BIN" "$@"
+fi
+
+# --- inside a fresh namespace after the run: fetch the session's commits ---
+if [[ "${1:-}" == "__fetch" ]]; then
+  repo=$TH_OVL_REPO state=$TH_OVL_STATE name=$TH_OVL_NAME
+  merged=$state/merged
+  mkdir -p "$merged"
+  mount -t overlay overlay \
+    -o "userxattr,lowerdir=$repo,upperdir=$state/up,workdir=$state/work" "$merged" \
+    || die "cannot mount the layer to fetch from it"
+  git -C "$merged" rev-parse --git-dir >/dev/null 2>&1 || exit 0
+  dirty=$(git -C "$merged" status --porcelain | wc -l)
+  head=$(git -C "$merged" rev-parse -q --verify HEAD || true)
+  if [[ -n "$head" ]] && ! git -C "$repo" merge-base --is-ancestor "$head" HEAD 2>/dev/null; then
+    if git -C "$repo" fetch -q "$merged" "HEAD:refs/heads/tinyhand/$name"; then
+      echo "tinyhand-overlay: commits fetched into branch tinyhand/$name ($(git -C "$repo" rev-parse --short "tinyhand/$name"))" >&2
+    else
+      echo "tinyhand-overlay: could not update branch tinyhand/$name; the commits stay in the layer" >&2
+    fi
+  else
+    echo "tinyhand-overlay: no new commits" >&2
+  fi
+  [[ "$dirty" -eq 0 ]] || echo "tinyhand-overlay: $dirty uncommitted change(s) stay in the layer" >&2
+  exit 0
+fi
+
+# --- outside: check, prepare, run, fetch ---
+[[ $# -ge 1 ]] || die "usage: tinyhand-overlay <name> [tinyhand args...]"
+name=$1; shift
+[[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "name must be letters, digits, '.', '_' or '-': $name"
+[[ "$(uname -s)" == Linux ]] || die "Linux only"
+command -v unshare >/dev/null || die "unshare (util-linux) not found"
+
+bin=$(command -v "${TINYHAND_BIN:-tinyhand}") || die "tinyhand not found (set TINYHAND_BIN)"
+bin=$(realpath "$bin")
+cwd=$(pwd -P)
+repo=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || repo=$cwd
+repo=$(realpath "$repo")
+[[ "$repo" != *[,:]* ]] || die "the repository path contains ',' or ':', which overlay options cannot carry: $repo"
+
+base=${TINYHAND_OVERLAY_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/tinyhand-overlay}
+mkdir -p "$base"
+state=$(realpath "$base")/$name
+[[ "$state/" != "$repo/"* ]] || die "the layer folder must be outside the repository: $state"
+[[ "$state" != *[,:]* ]] || die "the layer path contains ',' or ':': $state"
+
+mkdir -p "$state/up" "$state/work" "$state/sessions"
+if [[ -f "$state/repo" ]]; then
+  [[ "$(cat "$state/repo")" == "$repo" ]] || die "$name belongs to $(cat "$state/repo"), not $repo"
+else
+  printf '%s\n' "$repo" > "$state/repo"
+fi
+
+# One run per layer at a time.
+exec 9>"$state/lock"
+flock -n 9 || die "$name is already in use"
+
+export TH_OVL_REPO=$repo TH_OVL_STATE=$state TH_OVL_NAME=$name TH_OVL_CWD=$cwd \
+       TH_OVL_BIN=$bin TH_OVL_UID=$(id -u) TH_OVL_GID=$(id -g)
+self=$(realpath "$0")
+
+# tinyhand starts only after both mounts succeed: if the namespace or a mount
+# fails, __mount exits before the exec, never running on the real repository.
+# unshare and __mount exec rather than fork, so $child ends up being tinyhand.
+# A background job gets /dev/null as stdin unless told otherwise; ACP needs ours.
+unshare --user --map-root-user --mount -- bash "$self" __mount "$@" 0<&0 &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+status=0
+wait "$child" || status=$?
+# wait returns early when a trapped signal arrives; wait again for the real exit.
+while kill -0 "$child" 2>/dev/null; do wait "$child" || status=$?; done
+
+unshare --user --map-root-user --mount -- bash "$self" __fetch || true
+exit "$status"

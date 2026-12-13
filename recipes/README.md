@@ -1,0 +1,21 @@
+# Recipes
+
+A recipe is a tinyhand setup kept outside the core: a config, the files it
+names (prompts, a session-start script), any launcher, and how it performed.
+Run one with `tinyhand --config recipes/<name>/config.json`; paths inside a
+config resolve against its own folder.
+
+Recipes use only what [SPEC.md](../SPEC.md) documents. The core never reads
+this folder. When a recipe needs something the core lacks, that is a core
+change of its own.
+
+| Recipe | What it is | Benchmark |
+|---|---|---|
+| [freehand-parity](freehand-parity/) | Freehand's measured first message, for comparing with Freehand | 20/24 (30008ea), 21/24 (a5ce58c) |
+| [selfdev](selfdev/) | the setup tinyhand uses to write its own changes | none |
+| [overlay](overlay/) | runs tinyhand on a copy-on-write view of the repository; commits come out as a branch | none |
+| [t3-acp](t3-acp/) | tinyhand as an ACP agent in T3 Code | none |
+
+Each recipe's README says what it is for, how to run it, and its results.
+Benchmark results go in `<recipe>/bench/results.jsonl`, one run per line,
+with the tinyhand commit they ran against.

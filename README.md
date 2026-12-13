@@ -124,3 +124,4 @@ and compaction come from Freehand, ported to Rust. Its small design was
 inspired by Philipp Schmid's talk
 [I deleted 90% of my harness (And It Got Better)](https://www.youtube.com/watch?v=AnUH-wLTizU)
 (AI Engineer).
+* Ready-made setups and their benchmarks: [recipes/](recipes/)
