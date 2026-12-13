@@ -2676,6 +2676,32 @@ impl Agent {
             + estimate(&serde_json::to_value(items).unwrap()) as u64
     }
 
+    /// The compaction limit, in tokens: the smallest of `context_window -
+    /// reserve_tokens`, `floor(threshold_ratio * context_window)` and
+    /// `threshold_tokens` when set. The ratio keeps a large window at a
+    /// sensible share; the reserve keeps room for the reply on a small one.
+    /// `None` when there is no context window and no threshold, so nothing is
+    /// ever compacted.
+    fn compaction_limit(
+        context_window: Option<u64>,
+        reserve_tokens: u64,
+        threshold_ratio: f64,
+        threshold_tokens: Option<u64>,
+    ) -> Option<u64> {
+        match (context_window, threshold_tokens) {
+            (Some(w), Some(t)) => {
+                let ratio_cap = (threshold_ratio * w as f64).floor() as u64;
+                Some(w.saturating_sub(reserve_tokens).min(ratio_cap).min(t).max(1))
+            }
+            (Some(w), None) => {
+                let ratio_cap = (threshold_ratio * w as f64).floor() as u64;
+                Some(w.saturating_sub(reserve_tokens).min(ratio_cap).max(1))
+            }
+            (None, Some(t)) => Some(t.max(1)),
+            (None, None) => None,
+        }
+    }
+
     /// Automatic compaction, when enabled and over the threshold. Returns
     /// the replacement message list (system + summary + kept), or None when
     /// compaction is off, not due, or could not produce a smaller context.
@@ -2683,14 +2709,11 @@ impl Agent {
         if !self.compaction_enabled() {
             return None;
         }
-        let reserve = self.config.compaction.as_ref().and_then(|c| c.reserve_tokens).unwrap_or(16384);
-        let threshold = self.config.compaction.as_ref().and_then(|c| c.threshold_tokens);
-        let limit = match (self.model.context_window, threshold) {
-            (Some(w), Some(t)) => Some(w.saturating_sub(reserve).min(t).max(1)),
-            (Some(w), None) => Some(w.saturating_sub(reserve).max(1)),
-            (None, Some(t)) => Some(t.max(1)),
-            (None, None) => return None,
-        }?;
+        let comp = self.config.compaction.as_ref();
+        let reserve = comp.and_then(|c| c.reserve_tokens).unwrap_or(16384);
+        let ratio = comp.and_then(|c| c.threshold_ratio).unwrap_or(0.85);
+        let threshold = comp.and_then(|c| c.threshold_tokens);
+        let limit = Self::compaction_limit(self.model.context_window, reserve, ratio, threshold)?;
         if self.context_estimate(messages) <= limit {
             return None;
         }
@@ -3823,6 +3846,41 @@ mod tests {
         assert_eq!(image_mime(b"GIF89a......"), "image/gif");
         assert_eq!(image_mime(b"not an image"), "");
         assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+    }
+
+    #[test]
+    fn compaction_limit_with_the_default_ratio() {
+        // The default ratio is 0.85 and the default reserve is 16384. The
+        // limit is the smallest of context_window - reserve_tokens and
+        // floor(0.85 * context_window): a small window stays at the reserve, a
+        // large one sits at the ratio.
+        assert_eq!(Agent::compaction_limit(Some(32_768), 16_384, 0.85, None), Some(16_384));
+        assert_eq!(Agent::compaction_limit(Some(131_072), 16_384, 0.85, None), Some(111_411));
+        assert_eq!(Agent::compaction_limit(Some(262_144), 16_384, 0.85, None), Some(222_822));
+        assert_eq!(Agent::compaction_limit(Some(1_000_000), 16_384, 0.85, None), Some(850_000));
+    }
+
+    #[test]
+    fn compaction_limit_threshold_tokens_still_caps() {
+        // threshold_tokens caps the limit when it is the smallest, and never
+        // raises it above the other two.
+        assert_eq!(Agent::compaction_limit(Some(262_144), 16_384, 0.85, Some(50_000)), Some(50_000));
+        assert_eq!(Agent::compaction_limit(Some(32_768), 16_384, 0.85, Some(50_000)), Some(16_384));
+    }
+
+    #[test]
+    fn compaction_limit_with_a_custom_ratio() {
+        // A custom ratio changes the share of the window the limit may reach.
+        assert_eq!(Agent::compaction_limit(Some(262_144), 16_384, 0.5, None), Some(131_072));
+        assert_eq!(Agent::compaction_limit(Some(1_000_000), 16_384, 0.9, None), Some(900_000));
+    }
+
+    #[test]
+    fn compaction_limit_without_a_context_window() {
+        // Without a window only threshold_tokens applies; without either, no
+        // compaction.
+        assert_eq!(Agent::compaction_limit(None, 16_384, 0.85, Some(50_000)), Some(50_000));
+        assert_eq!(Agent::compaction_limit(None, 16_384, 0.85, None), None);
     }
 
     #[test]

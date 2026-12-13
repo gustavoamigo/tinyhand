@@ -84,9 +84,15 @@ pub struct CompactionConfig {
     /// On by default.
     #[serde(default)]
     pub enabled: Option<bool>,
-    /// Fixed threshold; default: context_window - reserve_tokens.
+    /// A cap on the compaction limit (§10). The limit is otherwise the
+    /// smallest of `context_window - reserve_tokens` and
+    /// `floor(threshold_ratio * context_window)`.
     #[serde(default)]
     pub threshold_tokens: Option<u64>,
+    /// The share of the context window the compaction limit may reach; default
+    /// 0.85. Must be a number greater than 0 and at most 1 (§10).
+    #[serde(default)]
+    pub threshold_ratio: Option<f64>,
     #[serde(default)]
     pub reserve_tokens: Option<u64>,
     #[serde(default)]
@@ -424,6 +430,15 @@ fn load_effective(chosen: Option<PathBuf>, project: bool) -> Result<Config, Stri
         if provider.api_key.is_some() && provider.api_key_env.is_some() {
             return Err(format!(
                 "provider '{name}' sets both api_key and api_key_env; a provider may set only one"
+            ));
+        }
+    }
+
+    // The compaction ratio must be a number greater than 0 and at most 1.
+    if let Some(ratio) = cfg.compaction.as_ref().and_then(|c| c.threshold_ratio) {
+        if !(ratio > 0.0 && ratio <= 1.0) {
+            return Err(format!(
+                "compaction.threshold_ratio must be a number greater than 0 and at most 1, got {ratio}"
             ));
         }
     }

@@ -1,4 +1,3 @@
 {
- "compaction": {"threshold_tokens": 222800},
  "environment_file": "environment.md"
 }

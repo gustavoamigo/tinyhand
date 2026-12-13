@@ -5,7 +5,6 @@ measured runs, so the two harnesses can be compared on the same tasks.
 
 * `environment.md` replaces the first-message template with Freehand's
   adapter text (its `ENV_NOTE`) plus the task.
-* Compaction triggers at 222,800 tokens.
 
 The config layers on your private config, which supplies the model and the
 server. The benchmark rig writes its own config for each trial; this folder

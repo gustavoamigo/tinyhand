@@ -271,7 +271,8 @@ environment variables named by `api_key_env`, or in the user config as
 | `bash_timeout_s` | `120` | Default seconds before a bash command's process group is killed |
 | `request_timeout_s` | `1800` | Global timeout on a whole provider request |
 | `compaction.enabled` | `true` | Automatic compaction on/off (§10) |
-| `compaction.threshold_tokens` | — | Fixed threshold; default: `context_window - reserve_tokens` |
+| `compaction.threshold_ratio` | `0.85` | The share of the context window the limit may reach; greater than 0, at most 1 (§10) |
+| `compaction.threshold_tokens` | — | A cap on the limit (§10) |
 | `compaction.reserve_tokens` | `16384` | Window head-room kept for the reply |
 | `compaction.keep_recent_tokens` | `20000` | Newest tokens kept verbatim through a compaction |
 | `compaction.estimate` | `"usage"` | `"usage"` measures with the provider-reported prompt sizes; `"chars"` is the pure character estimate (§10) |
@@ -549,10 +550,17 @@ message.
 
 ### The threshold
 
-Compaction runs when the measured size passes the limit. The limit is
-`context_window - reserve_tokens` (default reserve 16384). It is capped by
-`compaction.threshold_tokens` when that is set. With neither a window nor a
-threshold, nothing is ever compacted.
+Compaction runs when the measured size passes the limit. The limit is the
+smallest of three values: `context_window - reserve_tokens` (default reserve
+16384), `floor(threshold_ratio × context_window)` (default ratio 0.85), and
+`compaction.threshold_tokens` when that is set. The ratio keeps a large window
+at a sensible share. The reserve keeps room for the reply on a small one.
+`threshold_tokens` is a cap, as before. The ratio must be a number greater than
+0 and at most 1; any other value is a config error naming the key. With a
+262,144-token window the limit is 222,822; with 32,768 it stays 16,384; with
+1,000,000 it becomes 850,000. Without a context window, only
+`threshold_tokens` applies. With neither a window nor a threshold, nothing is
+ever compacted.
 
 ### The compaction
 

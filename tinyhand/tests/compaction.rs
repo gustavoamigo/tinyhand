@@ -458,3 +458,44 @@ fn keep_context_false_is_today_behaviour() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_ratio_outside_zero_to_one_is_a_config_error() {
+    // The compaction ratio must be a number greater than 0 and at most 1.
+    // 0, a value above 1 and a negative one are refused, each naming the key;
+    // no provider request is made.
+    for bad in [json!(0), json!(1.5), json!(-0.5)] {
+        let dir = tmpdir("bad-ratio");
+        let mock = common::MockProvider::start(vec![text_response("ok")]);
+        let mut cfg = mock.config_json();
+        cfg["compaction"] = json!({ "threshold_ratio": bad });
+        let config = write_config(&dir, &cfg);
+        let out = run_cli(&dir, &config, &["hi"]);
+        assert!(!out.status.success(), "ratio {bad} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("compaction.threshold_ratio"), "{stderr}");
+        assert!(mock.requests().is_empty(), "no provider request for ratio {bad}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_valid_ratio_is_accepted() {
+    // A ratio in (0, 1] is accepted: the boundary 1 and a share below it both
+    // load and run.
+    for good in [json!(1), json!(0.5)] {
+        let dir = tmpdir("valid-ratio");
+        let mock = common::MockProvider::start(vec![text_response("ok")]);
+        let mut cfg = mock.config_json();
+        cfg["compaction"] = json!({ "threshold_ratio": good });
+        let config = write_config(&dir, &cfg);
+        let out = run_cli(&dir, &config, &["hi"]);
+        assert!(
+            out.status.success(),
+            "ratio {good} must be accepted: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!mock.requests().is_empty(), "the provider was called for ratio {good}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
