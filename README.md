@@ -115,3 +115,12 @@ Every key with its default, and every environment variable: [SPEC.md §4](SPEC.m
 * The sandbox: [SPEC.md §14](SPEC.md#14-sandbox)
 * mcp-cli: [SPEC.md §15](SPEC.md#15-companion-binary-mcp-cli)
 * Agent skills: [SPEC.md §16](SPEC.md#16-agent-skills-skillmd)
+
+## Credits
+
+tinyhand is based on [Freehand](https://github.com/microsoft/FreeHand)
+([paper](https://arxiv.org/abs/2612.02442)). Its system prompt, tool texts
+and compaction come from Freehand, ported to Rust. Its small design was
+inspired by Philipp Schmid's talk
+[I deleted 90% of my harness (And It Got Better)](https://www.youtube.com/watch?v=AnUH-wLTizU)
+(AI Engineer).
