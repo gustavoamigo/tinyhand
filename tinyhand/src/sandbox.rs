@@ -6,6 +6,8 @@
 //! capability set irreversibly, then replaces itself with `bash -c`.
 
 use std::path::Path;
+#[cfg(feature = "sandbox")]
+use std::path::PathBuf;
 
 /// Paths granted read-only access (OS runtime/toolchain).
 #[allow(dead_code)]
@@ -14,6 +16,64 @@ pub const READONLY_PATHS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib64",
 #[allow(dead_code)]
 #[cfg(target_os = "macos")]
 pub const READONLY_PATHS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/etc", "/dev", "/System", "/Library"];
+
+/// Device files a sandboxed command may write: git and shell redirects need
+/// `/dev/null`, and `/dev/zero`, `/dev/full` and `/dev/tty` belong to the same
+/// set. Each is granted read-write only when it exists; the rest of `/dev`
+/// stays read-only. Linux and macOS alike.
+#[cfg(feature = "sandbox")]
+const READWRITE_DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/full", "/dev/tty"];
+
+/// The work-tree root of the git repository containing `cwd`, if any: the
+/// closest ancestor directory (cwd itself included) that holds a `.git` entry.
+/// `None` outside a repository.
+#[cfg(feature = "sandbox")]
+fn git_work_tree(cwd: &Path) -> Option<PathBuf> {
+    let mut dir = cwd.to_path_buf();
+    loop {
+        if dir.join(".git").exists() {
+            return Some(dir);
+        }
+        if !dir.pop() {
+            return None;
+        }
+    }
+}
+
+/// Resolve `p` against `base`; an absolute `p` passes through.
+#[cfg(feature = "sandbox")]
+fn resolve_against(base: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base.join(p)
+    }
+}
+
+/// When a work tree's `.git` is a file (a linked worktree or a submodule), the
+/// git directory it names and — when that directory holds a `commondir` file —
+/// the common directory it names. The `gitdir:` path resolves against the work
+/// tree; `commondir` resolves against the git directory. Empty for a normal
+/// repository (`.git` a directory) or an unreadable `.git`.
+#[cfg(feature = "sandbox")]
+fn git_meta_dirs(work_tree: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string(work_tree.join(".git")) else {
+        return out;
+    };
+    let Some(rest) = text.trim().strip_prefix("gitdir:") else {
+        return out;
+    };
+    let git_dir = resolve_against(work_tree, Path::new(rest.trim()));
+    out.push(git_dir.clone());
+    if let Ok(c) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let c = c.trim();
+        if !c.is_empty() {
+            out.push(resolve_against(&git_dir, Path::new(c)));
+        }
+    }
+    out
+}
 
 /// Build the capability set for a sandboxed command.
 ///
@@ -39,6 +99,31 @@ pub fn build_capabilities(cwd: &Path) -> nono::Result<nono::CapabilitySet> {
         if path.is_dir() {
             let result = caps.clone().allow_path(path, AccessMode::Read);
             caps = result.unwrap_or_else(|_| caps);
+        }
+    }
+    // Read/write on the device files git and shell redirects need; the rest of
+    // /dev stays read-only above. Each only when it exists.
+    for dev in READWRITE_DEVICES {
+        let path = Path::new(dev);
+        if path.exists() {
+            if let Ok(c) = caps.clone().allow_file(path, AccessMode::ReadWrite) {
+                caps = c;
+            }
+        }
+    }
+    // A session cwd inside a git repository also gets read/write on the work
+    // tree (so git works from a subfolder) and, for a linked worktree or a
+    // submodule (.git a file), on its git directory and common directory. The
+    // home folder stays denied and the network rule below is unchanged.
+    if let Some(work_tree) = git_work_tree(cwd) {
+        let mut dirs = vec![work_tree.clone()];
+        dirs.extend(git_meta_dirs(&work_tree));
+        for dir in dirs {
+            if dir.is_dir() {
+                if let Ok(c) = caps.clone().allow_path(&dir, AccessMode::ReadWrite) {
+                    caps = c;
+                }
+            }
         }
     }
     // Network policy.
@@ -106,5 +191,50 @@ mod tests {
     fn readonly_path_list_is_platform_appropriate() {
         assert!(READONLY_PATHS.contains(&"/usr"));
         assert!(READONLY_PATHS.contains(&"/etc"));
+    }
+
+    #[test]
+    #[cfg(feature = "sandbox")]
+    fn git_work_tree_finds_the_nearest_repository_root() {
+        let dir = std::env::temp_dir().join(format!("th-sbx-gwt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("a").join("b").join("c");
+        std::fs::create_dir_all(&sub).unwrap();
+        // `.git` sits at `a`, two levels above the start.
+        std::fs::create_dir(dir.join("a").join(".git")).unwrap();
+        assert_eq!(git_work_tree(&sub), Some(dir.join("a")));
+        // Outside a repository there is no work tree.
+        let outside = std::env::temp_dir().join(format!("th-sbx-gwt-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        assert_eq!(git_work_tree(&outside), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    #[cfg(feature = "sandbox")]
+    fn git_meta_dirs_reads_gitdir_and_commondir() {
+        let dir = std::env::temp_dir().join(format!("th-sbx-gmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wt = dir.join("wt");
+        let gitdir = dir.join("main").join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        // A linked worktree's `.git` is a file naming the git directory.
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        // The git directory's `commondir` points back at the main `.git`.
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+
+        let dirs = git_meta_dirs(&wt);
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        assert_eq!(dirs[0], gitdir);
+        assert_eq!(dirs[1], gitdir.join("../.."));
+
+        // A normal repository (`.git` a directory) has no meta dirs.
+        let normal = dir.join("normal");
+        std::fs::create_dir_all(normal.join(".git")).unwrap();
+        assert!(git_meta_dirs(&normal).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

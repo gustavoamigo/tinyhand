@@ -704,13 +704,26 @@ With `TINYHAND_SANDBOX=1`, a bash call self-re-execs
 `api_key_env` name from the child environment and adding the session's
 env-file variables after the stripping (no name is refused). `__exec`
 builds the capability set — read/write on the session cwd and `/tmp` (when
-they exist), read-only on the OS runtime paths (`/usr`, `/bin`, `/sbin`,
-`/lib`, `/lib64`, `/etc`, `/dev` on Linux; `/usr`, `/bin`, `/sbin`, `/lib`,
-`/etc`, `/dev`, `/System`, `/Library` on macOS), everything else denied
-(including `$HOME` dotfiles) — blocks network when `TINYHAND_NET=0`,
-applies it irreversibly, and replaces itself with
+they exist), read/write on the device files `/dev/null`, `/dev/zero`,
+`/dev/full` and `/dev/tty` (each only when it exists; the rest of `/dev`
+stays read-only), read/write on the git work-tree root when the cwd is
+inside a repository (plus its git directory and common directory when
+`.git` there is a file), read-only on the OS runtime paths (`/usr`,
+`/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/dev` on Linux; `/usr`,
+`/bin`, `/sbin`, `/lib`, `/etc`, `/dev`, `/System`, `/Library` on macOS),
+everything else denied (including `$HOME` dotfiles) — blocks network when
+`TINYHAND_NET=0`, applies it irreversibly, and replaces itself with
 `<TINYHAND_SHELL|bash> -c <command>`. A policy that cannot be built or
 applied exits 126; a failed exec exits 127.
+
+The git grant lets git work from a subfolder of the work tree: the whole
+work-tree root is read/write, and a linked worktree or submodule (`.git` a
+file) additionally gets its git directory and common directory. Because
+`~/.gitconfig` is not readable inside the sandbox, a git identity can be
+given to sandboxed commands through the session-start script's `session.env`
+— `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
+`GIT_COMMITTER_EMAIL` — which git reads in place of the config file; the
+home folder stays denied, so credentials and keys remain out of reach.
 
 Without the `sandbox` feature, `__exec` just execs the shell, and a bash
 call with `TINYHAND_SANDBOX=1` is refused with a result naming the feature
