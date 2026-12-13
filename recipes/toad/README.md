@@ -36,4 +36,6 @@ list cannot be extended from outside, so `toad acp` is the way in.
 
 ## Tested
 
-Not yet.
+Toad 0.6.20 on Fedora 43: a prompt in a scratch repository ran a tool call,
+streamed the reply, and committed; the tool call and the reply showed in
+Toad's conversation view.

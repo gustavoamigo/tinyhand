@@ -105,4 +105,7 @@ On Fedora 43, kernel 7.2:
   run, stdin, exit codes and SIGTERM forwarding with a stand-in program.
 * Both together: one sandboxed tinyhand session through the overlay whose
   commit arrived as the branch while the real repository stayed unchanged.
-* Not yet tested in Toad or under ACP.
+* In Toad 0.6.20, the "Both together" command over ACP: the commit carried
+  the identity `session.sh` copied, `HOME` was the private home,
+  `cat /home/gamigo/.gitconfig` was denied, and the commit arrived as branch
+  `tinyhand/<name>` while the real repository's files stayed unchanged.
