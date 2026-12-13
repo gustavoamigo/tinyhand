@@ -1,3 +1,4 @@
 /target
 /tinyhand/.tinyhand/
 /.tinyhand/sessions/
+/.tinyhand/config.json

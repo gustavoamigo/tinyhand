@@ -60,9 +60,9 @@ tinyhand/
     └── src/main.rs             # list/info/grep/call + lazy daemon
 ```
 
-The repo also ships two files of its own. `.tinyhand/config.json` points at
-a local model server used by the e2e tests. `.agents/skills/mcp-cli/SKILL.md`
-documents the mcp-cli surface (§16).
+The repo also ships `.agents/skills/mcp-cli/SKILL.md`, which documents the
+mcp-cli surface (§16). It ships no config: `.tinyhand/config.json` is
+ignored, so a local one stays private. The e2e tests write their own.
 
 ### Root `Cargo.toml`
 
