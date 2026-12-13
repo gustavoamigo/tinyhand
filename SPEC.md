@@ -761,10 +761,18 @@ a submodule — the git directory it names is granted too, and that directory's
 `commondir`.
 
 Every provider's API key variable is removed from the command's environment.
-The session's `session.env` variables are added after that. Because the home
-folder is denied, git cannot read `~/.gitconfig`. Give a git identity through
-`session.env` instead: `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
-`GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`.
+The session's `session.env` variables are added after that.
+
+The home folder is denied, so `~/.gitconfig` and `~/.config/git/config` are
+present but unreadable. Git fails when it tries to read them. tinyhand sets
+`GIT_CONFIG_GLOBAL=/dev/null` in a sandboxed command's environment, so git
+skips both files. It does so only when `GIT_CONFIG_GLOBAL` is not already
+set. A session-start script can point it at a file the command can read.
+Unsandboxed commands are unchanged.
+
+Git still needs an identity. Give it through `session.env`:
+`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
+`GIT_COMMITTER_EMAIL`.
 
 **How it works:** for each command, tinyhand starts a copy of itself
 (`tinyhand __exec --cwd <dir> -- <command>`). The copy applies the rules,

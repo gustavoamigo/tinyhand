@@ -357,3 +357,134 @@ fn exec_sandbox_write_outside_the_granted_folders_fails() {
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// A denied HOME that also holds a `~/.gitconfig` and an XDG
+/// `~/.config/git/config`. The sandbox denies the home, so both files are
+/// present but unreadable — the case that made git fail before the
+/// `GIT_CONFIG_GLOBAL` fix.
+#[cfg(feature = "sandbox")]
+fn denied_home_with_gitconfig(tag: &str) -> std::path::PathBuf {
+    let home = denied_home(tag);
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[user]\n\tname = Home User\n\temail = home@invalid\n",
+    )
+    .unwrap();
+    let xdg = home.join(".config").join("git");
+    std::fs::create_dir_all(&xdg).unwrap();
+    std::fs::write(
+        xdg.join("config"),
+        "[user]\n\tname = XDG User\n\temail = xdg@invalid\n",
+    )
+    .unwrap();
+    home
+}
+
+#[cfg(feature = "sandbox")]
+#[test]
+fn exec_sandbox_git_works_with_an_unreadable_gitconfig() {
+    let dir = tmpdir("gitcfg");
+    let home = denied_home_with_gitconfig("gitcfg");
+    let repo = dir.join("repo");
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    assert!(run_git(&repo, &home, &["init", "-q", "-b", "master"]).status.success());
+    std::fs::write(repo.join("hello.txt"), "hello\n").unwrap();
+
+    // The home is denied, so ~/.gitconfig and ~/.config/git/config exist but
+    // are unreadable. run_exec points GIT_CONFIG_GLOBAL at /dev/null, so git
+    // skips both and status/add/commit succeed (identity from the environment).
+    let out = Command::new(tinyhand_bin())
+        .args(["__exec", "--cwd", sub.to_str().unwrap(), "--"])
+        .arg("git status --porcelain && echo STATUS_OK; git add ../hello.txt && echo ADD_OK; GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@x GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@x git commit -q -m init && echo COMMIT_OK")
+        .env("HOME", home.to_str().unwrap())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(126) {
+        eprintln!("skipping: sandbox unsupported on this kernel: {stderr}");
+        return;
+    }
+    assert!(stdout.contains("STATUS_OK"), "git status failed: {stdout} {stderr}");
+    assert!(stdout.contains("ADD_OK"), "git add failed: {stdout} {stderr}");
+    assert!(stdout.contains("COMMIT_OK"), "git commit failed: {stdout} {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(feature = "sandbox")]
+#[test]
+fn exec_sandbox_git_works_in_a_worktree_with_an_unreadable_gitconfig() {
+    let dir = tmpdir("gitcfgwt");
+    let home = denied_home_with_gitconfig("gitcfgwt");
+    let main = dir.join("main");
+    let wt = dir.join("wt");
+    std::fs::create_dir_all(&main).unwrap();
+    assert!(run_git(&main, &home, &["init", "-q", "-b", "master"]).status.success());
+    std::fs::write(main.join("f.txt"), "init\n").unwrap();
+    assert!(run_git(&main, &home, &["add", "f.txt"]).status.success());
+    assert!(run_git(&main, &home, &["commit", "-q", "-m", "init"]).status.success());
+    assert!(run_git(&main, &home, &["worktree", "add", wt.to_str().unwrap()]).status.success());
+
+    let out = Command::new(tinyhand_bin())
+        .args(["__exec", "--cwd", wt.to_str().unwrap(), "--"])
+        .arg("git status --porcelain && echo STATUS_OK; echo change >> f.txt && git add f.txt && GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@x GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@x git commit -q -m second && echo WT_COMMIT_OK")
+        .env("HOME", home.to_str().unwrap())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(126) {
+        eprintln!("skipping: sandbox unsupported on this kernel: {stderr}");
+        return;
+    }
+    assert!(stdout.contains("STATUS_OK"), "worktree git status failed: {stdout} {stderr}");
+    assert!(stdout.contains("WT_COMMIT_OK"), "worktree git failed: {stdout} {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(feature = "sandbox")]
+#[test]
+fn exec_sandbox_respects_a_pre_set_git_config_global() {
+    let dir = tmpdir("gitcfgenv");
+    let home = denied_home_with_gitconfig("gitcfgenv");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(run_git(&repo, &home, &["init", "-q", "-b", "master"]).status.success());
+    std::fs::write(repo.join("f.txt"), "init\n").unwrap();
+    assert!(run_git(&repo, &home, &["add", "f.txt"]).status.success());
+    assert!(run_git(&repo, &home, &["commit", "-q", "-m", "init"]).status.success());
+    // A readable git config inside the repository.
+    let cfg = repo.join("session-gitconfig");
+    std::fs::write(
+        &cfg,
+        "[user]\n\tname = Session Config\n\temail = session@config.invalid\n",
+    )
+    .unwrap();
+
+    // A session-start script can set GIT_CONFIG_GLOBAL in session.env; those
+    // variables reach __exec as environment variables (exec_bash adds them),
+    // so setting it here is that path. run_exec must not override it, and git
+    // takes the identity from the file it names.
+    let out = Command::new(tinyhand_bin())
+        .args(["__exec", "--cwd", repo.to_str().unwrap(), "--"])
+        .arg("echo change >> f.txt && git add f.txt && git commit -q -m second && git log -1 --format=%an")
+        .env("HOME", home.to_str().unwrap())
+        .env("GIT_CONFIG_GLOBAL", cfg.to_str().unwrap())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(126) {
+        eprintln!("skipping: sandbox unsupported on this kernel: {stderr}");
+        return;
+    }
+    assert!(
+        stdout.contains("Session Config"),
+        "the pre-set GIT_CONFIG_GLOBAL was not used: {stdout} {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}

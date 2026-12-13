@@ -148,6 +148,15 @@ pub fn run_exec(cwd: &Path, command: &str) -> ! {
         eprintln!("tinyhand __exec: cannot apply sandbox: {e}");
         std::process::exit(126);
     }
+    // The home folder is denied, so a `~/.gitconfig` is present but
+    // unreadable and git treats that as fatal. Point git's global config at
+    // `/dev/null` so it skips `~/.gitconfig` and `~/.config/git/config` —
+    // unless the environment already names one (tinyhand's environment or the
+    // session's `session.env`), so a session-start script can direct git at a
+    // file it can read. Only sandboxed commands get this.
+    if std::env::var("GIT_CONFIG_GLOBAL").is_err() {
+        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+    }
     exec_shell(cwd, command)
 }
 
