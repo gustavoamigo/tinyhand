@@ -9,8 +9,10 @@ measured runs, so the two harnesses can be compared on the same tasks.
   URL is port 8095, the counting proxy in front of the server on 8094.
 * Compaction triggers at 222,800 tokens.
 
-The benchmark rig writes this config itself for each trial; this folder
-records what it used. To run it by hand:
+This config is complete and does not layer on a user config. The benchmark rig
+runs without one, and the config records exactly what the benchmark measured.
+The rig writes it itself for each trial; this folder records what it used. To
+run it by hand:
 
 ```bash
 tinyhand --config recipes/freehand-parity/config.json "<task>"

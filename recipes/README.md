@@ -3,7 +3,10 @@
 A recipe is a tinyhand setup kept outside the core: a config, the files it
 names (prompts, a session-start script), any launcher, and how it performed.
 Run one with `tinyhand --config recipes/<name>/config.json`; paths inside a
-config resolve against its own folder.
+config resolve against its own folder. A recipe's config layers on your
+private config (`~/.config/tinyhand/config.json`), which is loaded first as
+the base. Each recipe's README says whether it relies on the private config
+for a model or a key, or carries everything itself.
 
 Recipes use only what [SPEC.md](../SPEC.md) documents. The core never reads
 this folder. When a recipe needs something the core lacks, that is a core

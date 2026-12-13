@@ -1,4 +1,1 @@
-{"default_model": "m",
- "providers": {"local": {"wire": "openai", "url": "http://127.0.0.1:8094/v1/chat/completions", "api_key_env": null}},
- "models": {"m": {"provider": "local", "id": "qwen4-35b-a3b-ud-iq4_xs", "reasoning_effort": "high",
-                  "max_output_tokens": 32768, "context_window": 262144}}}
+{"default_model": "m"}

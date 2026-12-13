@@ -59,10 +59,12 @@ default. Its path is announced on stderr. Sub-agents are just
 
 ## Configure
 
-The first existing config wins: `$TINYHAND_CONFIG`, `./.tinyhand/config.json`
-(project), `~/.config/tinyhand/config.json` (user-global). `--config <path>`
-names the file for one run and beats all three. Secrets stay in environment
-variables named by `api_key_env`.
+The user config `~/.config/tinyhand/config.json` is the base: it is always
+loaded first and holds your providers and keys. The config you choose —
+`--config <path>`, `$TINYHAND_CONFIG`, or `./.tinyhand/config.json` — layers
+on top of it. Recipes are configs of this kind; `recipes/` has examples.
+Secrets stay in environment variables named by `api_key_env`, or in the user
+config as `api_key`.
 
 ```json
 {

@@ -166,36 +166,62 @@ tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
 
 ## 4. Configuration (`config.rs`)
 
-tinyhand reads its settings from one JSON file. The file names the model
-providers and their endpoints, the default model, and the timeouts. This is
-how the file is found, and what it can hold.
+tinyhand reads its settings from JSON config files. A file names the model
+providers and their endpoints, the default model, and the timeouts. Each run
+uses two files: the user config is the base, and a chosen config is layered
+on top of it.
 
-`--config <path>` (§3) names the config file for this run. It beats every
-candidate below. When it is given, tinyhand never falls back to another
-config. Otherwise the first existing candidate wins, in precedence order:
+### The user config and the chosen config
 
-1. `$TINYHAND_CONFIG` (when set and non-empty)
-2. `./.tinyhand/config.json` (project-local)
-3. `~/.config/tinyhand/config.json` (user-global)
+The user config is `~/.config/tinyhand/config.json`. When it exists it is
+always loaded first, as the base. It is the private file: a provider may hold
+an `api_key` in it, and it is the only file that may hold `trusted_folders`.
+
+The chosen config is layered on the base. It is, in order:
+
+1. `--config <path>` (§3), when given. A missing or unreadable file is an
+   error; tinyhand does not fall back to `$TINYHAND_CONFIG` or the project
+   config.
+2. `$TINYHAND_CONFIG`, when set, non-empty, and naming an existing file.
+3. `./.tinyhand/config.json` (project-local), when it exists.
+
+When the chosen file is the user config itself, it is loaded once. Without a
+user config the result is exactly the chosen file alone, as before.
+
+### The merge
+
+The merge works on the JSON. Objects merge key by key and recursively. Every
+other value — a string, number, boolean or array — replaces the base's. The
+relative keys `system_prompt_file`, `environment_file` and `session_start`
+resolve against the folder of the file that set them; they are resolved per
+file before the merge, so each keeps the meaning of the file it came from.
+
+### What each file may hold
+
+`trusted_folders` is honoured only in the user config; in the project config
+it is an error naming the key and the file. An `api_key` is allowed only in
+the user config; in any other config it is an error naming the file. A
+provider sets `api_key` or `api_key_env`, never both. The user config must
+not be readable by group or others while it holds an `api_key`; tinyhand
+refuses it and says to `chmod 600` the file. A key from the file reaches only
+the provider request — never output, logs, the transcript, or a command's
+environment.
 
 A file named by `--config` is the user's choice, like `$TINYHAND_CONFIG`. It
-is not a project config, so `session_start` is allowed in it.
-`trusted_folders` is still honoured only in
-`~/.config/tinyhand/config.json`. A relative `--config` path resolves against
-the directory tinyhand was started in. The paths inside the file still
-resolve against the config file's own directory: `system_prompt_file`,
-`environment_file` and `session_start`. A missing or unreadable file is an
-error, and so is `--config` without a path. The error names the option and
-the path. It works with every mode — single-shot, REPL, `--acp` and resume
-(`--session`). `--trust` and `--untrust` keep writing only the user config,
-whatever `--config` says.
+is not a project config, so `session_start` is allowed in it. A relative
+`--config` path resolves against the directory tinyhand was started in. A
+missing or unreadable file is an error, and so is `--config` without a path.
+The error names the option and the path. It works with every mode —
+single-shot, REPL, `--acp` and resume (`--session`). `--trust` and `--untrust`
+keep writing only the user config, whatever `--config` says.
 
-When no candidate exists, loading yields an empty config. The CLI then fails
+When neither file exists, loading yields an empty config. The CLI then fails
 at model resolution with guidance. The ACP frontend runs with an empty
 config; its sessions fail until a model is set. Plain JSON adds no
 dependencies (`serde_json` is already required). Providers and models are
 separate, so several models can share one endpoint. Secrets stay in
-environment variables named by `api_key_env`.
+environment variables named by `api_key_env`, or in the user config as
+`api_key`.
 
 ```json
 {
@@ -225,6 +251,7 @@ environment variables named by `api_key_env`.
 | `providers.<name>.wire` | — | `"openai"` or `"anthropic"` (required) |
 | `providers.<name>.url` | — | Endpoint the wire POSTs to (required) |
 | `providers.<name>.api_key_env` | `null` | Env var holding the API key; when named, the var must exist or resolution fails. `null` = no auth header (local servers) |
+| `providers.<name>.api_key` | — | The API key itself; only in the user config, which must not be group- or other-readable. A provider sets this or `api_key_env`, not both |
 | `models.<alias>.provider` | — | Provider name (required) |
 | `models.<alias>.id` | — | Model id sent on the wire (required) |
 | `models.<alias>.reasoning_effort` | — | Sent as `reasoning_effort` on every openai request when set |
@@ -245,10 +272,12 @@ environment variables named by `api_key_env`.
 | `compaction.estimate` | `"usage"` | `"usage"` measures with the provider-reported prompt sizes; `"chars"` is the pure character estimate (§10) |
 | `compaction.keep_context` | `true` | Keep the first message's leading `<context>` block across a compaction (§10) |
 
-Relative config paths resolve against the config file's directory; absolute
-paths pass through. The relative keys are `system_prompt_file`,
-`environment_file` and `session_start`. Every provider's `api_key_env` name
-is collected for the sandbox's env stripping (§14).
+Relative config paths resolve against the folder of the file that set them;
+absolute paths pass through. The relative keys are `system_prompt_file`,
+`environment_file` and `session_start`. They are resolved per file before the
+merge. Every provider's `api_key_env` name is collected for the sandbox's env
+stripping (§14); an `api_key` from the file is not an environment variable and
+is never stripped, because it never enters one.
 
 ### Environment overrides
 
