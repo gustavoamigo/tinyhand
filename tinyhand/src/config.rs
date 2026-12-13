@@ -15,6 +15,7 @@
 //! otherwise stay in environment variables referenced by `api_key_env`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -28,7 +29,7 @@ pub enum Wire {
     Anthropic,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Provider {
     pub wire: Wire,
     pub url: String,
@@ -42,6 +43,19 @@ pub struct Provider {
     /// logs, the transcript, or a command's environment.
     #[serde(default)]
     pub api_key: Option<String>,
+}
+
+/// `Debug` with the `api_key` redacted, so a stray `{:?}` can never print a
+/// key. A set key shows as `Some("<redacted>")`; an absent one shows `None`.
+impl fmt::Debug for Provider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Provider")
+            .field("wire", &self.wire)
+            .field("url", &self.url)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,14 +145,17 @@ pub struct Config {
     /// Where this config was loaded from (for `system_prompt_file`).
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
-    /// True when this config is the project config (`./.tinyhand/config.json`),
-    /// whose `session_start` names the project script rather than the user's.
+    /// The user's own session-start script, resolved while the config files
+    /// are loaded. It comes from the user's files only — the user config, or a
+    /// `--config` / `$TINYHAND_CONFIG` layered on it (the chosen one wins). A
+    /// project config's `session_start` never lands here: it names only the
+    /// project script. `None` when the user's files name no script.
     #[serde(skip)]
-    pub from_project_config: bool,
+    pub user_session_start: Option<PathBuf>,
 }
 
 /// A model alias resolved to everything the agent loop needs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedModel {
     pub alias: String,
     pub model_id: String,
@@ -149,6 +166,24 @@ pub struct ResolvedModel {
     pub max_output_tokens: Option<u64>,
     pub context_window: Option<u64>,
     pub send_reasoning: Option<String>,
+}
+
+/// `Debug` with the `api_key` redacted, so a stray `{:?}` can never print a
+/// key. A set key shows as `Some("<redacted>")`; an absent one shows `None`.
+impl fmt::Debug for ResolvedModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedModel")
+            .field("alias", &self.alias)
+            .field("model_id", &self.model_id)
+            .field("wire", &self.wire)
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("context_window", &self.context_window)
+            .field("send_reasoning", &self.send_reasoning)
+            .finish()
+    }
 }
 
 /// The user config path (`~/.config/tinyhand/config.json`): the always-loaded
@@ -302,6 +337,12 @@ fn chosen_config_path() -> Option<PathBuf> {
     None
 }
 
+/// The `session_start` of an already-resolved config value, as the absolute
+/// path it now holds. `None` when the key is absent or null.
+fn session_start_of(value: &Value) -> Option<PathBuf> {
+    value.get("session_start").and_then(Value::as_str).map(PathBuf::from)
+}
+
 /// Load the effective config: the user config as the base with `chosen`
 /// layered on top. `chosen` is None when only the user config may apply.
 /// `project` marks `chosen` as the project config
@@ -309,10 +350,19 @@ fn chosen_config_path() -> Option<PathBuf> {
 fn load_effective(chosen: Option<PathBuf>, project: bool) -> Result<Config, String> {
     // The base: the user config, when it exists.
     let user_path = user_config_path();
-    let mut merged: Option<Value> = match &user_path {
-        Some(p) if p.is_file() => Some(load_file_json(p, true)?),
-        _ => None,
-    };
+    let mut merged: Option<Value> = None;
+    // The user's own session-start script, tracked as the files are read. It
+    // comes from the user's files only: the user config, or a --config /
+    // $TINYHAND_CONFIG layered on it (the chosen one wins). A project config's
+    // session_start never lands here — it names only the project script.
+    let mut user_session_start: Option<PathBuf> = None;
+    if let Some(p) = &user_path {
+        if p.is_file() {
+            let value = load_file_json(p, true)?;
+            user_session_start = session_start_of(&value);
+            merged = Some(value);
+        }
+    }
     let mut source = user_path.clone();
 
     // The chosen config, layered on the base. When it is the user config
@@ -322,6 +372,14 @@ fn load_effective(chosen: Option<PathBuf>, project: bool) -> Result<Config, Stri
         let already_base = chosen_is_user && merged.is_some();
         if !already_base {
             let chosen_value = load_file_json(chosen_path, chosen_is_user)?;
+            // A --config / $TINYHAND_CONFIG is one of the user's own files, so
+            // its session_start becomes the user's (the chosen one wins). A
+            // project config's session_start does not.
+            if !project {
+                if let Some(s) = session_start_of(&chosen_value) {
+                    user_session_start = Some(s);
+                }
+            }
             match &mut merged {
                 None => merged = Some(chosen_value),
                 Some(base) => merge_json(base, chosen_value),
@@ -359,7 +417,7 @@ fn load_effective(chosen: Option<PathBuf>, project: bool) -> Result<Config, Stri
         )
     })?;
     cfg.source_path = source;
-    cfg.from_project_config = project;
+    cfg.user_session_start = user_session_start;
 
     // A provider may set `api_key` or `api_key_env`, not both.
     for (name, provider) in &cfg.providers {
@@ -611,5 +669,26 @@ mod tests {
         cfg.providers.get_mut("local").unwrap().api_key = Some("file-key".into());
         let m = cfg.resolve(Some("qwen")).unwrap();
         assert_eq!(m.api_key.as_deref(), Some("file-key"));
+    }
+
+    #[test]
+    fn debug_output_redacts_the_api_key() {
+        // A provider holding a key must never print it.
+        let mut cfg: Config = serde_json::from_str(SAMPLE).unwrap();
+        cfg.providers.get_mut("local").unwrap().api_key = Some("sk-live-secret".into());
+        let provider_dbg = format!("{:?}", cfg.providers["local"]);
+        assert!(!provider_dbg.contains("sk-live-secret"), "{provider_dbg}");
+        assert!(provider_dbg.contains("<redacted>"), "{provider_dbg}");
+
+        // The resolved model carries the same key and must redact it too.
+        let model = cfg.resolve(Some("qwen")).unwrap();
+        let model_dbg = format!("{:?}", model);
+        assert!(!model_dbg.contains("sk-live-secret"), "{model_dbg}");
+        assert!(model_dbg.contains("<redacted>"), "{model_dbg}");
+
+        // A provider without a key shows None, not a redaction placeholder.
+        cfg.providers.get_mut("local").unwrap().api_key = None;
+        let provider_dbg = format!("{:?}", cfg.providers["local"]);
+        assert!(provider_dbg.contains("api_key: None"), "{provider_dbg}");
     }
 }

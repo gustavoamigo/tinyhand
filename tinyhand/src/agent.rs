@@ -567,17 +567,16 @@ pub const DEFAULT_SESSION_START_TIMEOUT_S: u64 = 10;
 /// before the newline rule.
 const SESSION_START_TEXT_MAX_CHARS: usize = 40_000;
 
-/// The user's own session-start script, if any: the `session_start` config
-/// key (a path relative to the config file), else `~/.config/tinyhand/session.sh`
+/// The user's own session-start script, if any: the script tracked at load
+/// time from the user's own files (the user config, or a `--config` /
+/// `$TINYHAND_CONFIG` layered on it), else `~/.config/tinyhand/session.sh`
 /// when it exists as a file. The project config's `session_start` is not the
 /// user's script — it names the project script (folder trust below). `None`
 /// when there is none, and then a session start does exactly what it always
 /// did.
 pub fn session_start_script(config: &Config) -> Option<PathBuf> {
-    if !config.from_project_config {
-        if let Some(p) = config.session_start_path() {
-            return Some(p);
-        }
+    if let Some(p) = &config.user_session_start {
+        return Some(p.clone());
     }
     let home = home_dir()?;
     let f = home.join(".config/tinyhand/session.sh");
@@ -3372,10 +3371,10 @@ mod tests {
         });
     }
 
-    /// A config whose `session_start` names `script.sh` in `dir`.
+    /// A config whose user session-start script is `script.sh` in `dir`.
     fn script_config(dir: &Path) -> Config {
         Config {
-            session_start: Some("script.sh".into()),
+            user_session_start: Some(dir.join("script.sh")),
             source_path: Some(dir.join("config.json")),
             ..Config::default()
         }
@@ -3571,7 +3570,7 @@ mod tests {
     fn trusted_project_script_runs_after_the_users() {
         with_clean_env(None, |home| {
             let dir = temp_dir("proj-after-user");
-            // The user's script, named by the config's session_start.
+            // The user's script, tracked as the config's user session-start script.
             std::fs::write(
                 dir.join("script.sh"),
                 "#!/bin/bash\necho \"USER_VAR=u\" >> \"$TINYHAND_ENV_FILE\"\nprintf 'user-text'",

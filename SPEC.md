@@ -207,6 +207,11 @@ refuses it and says to `chmod 600` the file. A key from the file reaches only
 the provider request — never output, logs, the transcript, or a command's
 environment.
 
+The user's session-start script comes from the user's files: the user config,
+or a `--config` / `$TINYHAND_CONFIG` layered on it (the chosen one wins). It
+is tracked while the files load. A project config's `session_start` names only
+the project script and never becomes the user's script (§13).
+
 A file named by `--config` is the user's choice, like `$TINYHAND_CONFIG`. It
 is not a project config, so `session_start` is allowed in it. A relative
 `--config` path resolves against the directory tinyhand was started in. A
@@ -260,7 +265,7 @@ environment variables named by `api_key_env`, or in the user config as
 | `models.<alias>.send_reasoning` | auto | `"true"`/`"on"`/`"false"`/`"off"` override; auto sends earlier `reasoning_content` back for qwen[3-9]/qwq, deepseek-reasoner/v3.2+/flash/r\d+/v4+, kimi-k2+, glm-4.5+/glm-5+, minimax-m2+ (§9) |
 | `system_prompt_file` | — | Path (relative to the config file) replacing `prompts/system.md` at run time |
 | `environment_file` | — | Path (relative to the config file) replacing the `prompts/environment.md` template (§6) |
-| `session_start` | — | User config: path (relative to the config file) naming the user's session-start script (§13). Project config: path naming the **project** session script, which runs only when its folder is trusted (§13) |
+| `session_start` | — | User config or `--config` / `$TINYHAND_CONFIG` (the chosen one wins): path (relative to the config file) naming the user's session-start script (§13). Project config: path naming the **project** session script, which runs only when its folder is trusted and never becomes the user's script (§13) |
 | `session_start_timeout_s` | `10` | Seconds before each session-start script's process group is killed (§13) |
 | `trusted_folders` | — | User config only: `{"<folder>": "<sha256 of the project script>"}` (§13); in the project config an error naming the key and the file |
 | `bash_timeout_s` | `120` | Default seconds before a bash command's process group is killed |
@@ -676,11 +681,13 @@ starts — a new CLI session, every ACP `session/new`, and every ACP
 `session/load`. They do not run on a CLI resume. Without a script, a session
 start does exactly what it always did.
 
-**The user's script.** The user's script is the `session_start` config key,
-a path relative to the config file. Failing that, it is
-`~/.config/tinyhand/session.sh` when that exists as a file. The project
-config's `session_start` is not the user's script. It names the project
-script below.
+**The user's script.** The user's script comes from the user's own files: the
+user config's `session_start` key, a path relative to that config file, or a
+`--config` / `$TINYHAND_CONFIG` layered on top of it. The chosen one wins. It
+is tracked while the files load and is never read back from the merged
+`session_start`. Failing all of them, it is `~/.config/tinyhand/session.sh`
+when that exists as a file. The project config's `session_start` is not the
+user's script. It names the project script below and never becomes the user's.
 
 **The project script.** The project script belongs to the session's
 **project folder**. The project folder is the git root of the cwd, or the cwd

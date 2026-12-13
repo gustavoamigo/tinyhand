@@ -406,14 +406,94 @@ fn session_start_sources_stay_separate_with_both_files() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
 
     let ran = std::fs::read_to_string(&marker).unwrap_or_default();
-    // The project script ran, from the project config's session_start.
+    // The user's script runs: it comes from the user's own file (the user
+    // config), tracked at load time, not from the merged session_start.
+    assert!(ran.contains("USER_RAN"), "the user's script did not run: {ran}");
+    // The project script runs too, because its folder is trusted. The two
+    // sources stay separate: the user's script is the user config's, the
+    // project script is the project config's.
     assert!(ran.contains("PROJECT_RAN"), "the project script did not run: {ran}");
-    // The user config's session_start is not the user's script here: the
-    // user's script source stays ~/.config/tinyhand/session.sh, which is
-    // absent, so the user's script did not run. The merge did not turn the
-    // project's session_start into the user's, nor the user's into the
-    // project's.
-    assert!(!ran.contains("USER_RAN"), "the user config's session_start ran: {ran}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn user_script_runs_when_the_project_script_is_untrusted() {
+    let dir = tmpdir("ssuntrusted");
+    let home = tmpdir("ssuntrusted-home");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let marker = dir.join("marker");
+
+    // The user config names the user's own script.
+    std::fs::create_dir_all(home.join(".config/tinyhand")).unwrap();
+    std::fs::write(
+        home.join(".config/tinyhand/user.sh"),
+        format!("#!/bin/bash\necho USER_RAN >> {}\n", marker.display()),
+    )
+    .unwrap();
+    let mut user = one_model_cfg(&mock, "mock", "mock", "mock-model");
+    user["session_start"] = json!("user.sh");
+    write_user_config(&home, &user);
+
+    // The project config names the project script, but the folder is not
+    // trusted.
+    std::fs::create_dir_all(dir.join(".tinyhand")).unwrap();
+    std::fs::write(
+        dir.join(".tinyhand/project.sh"),
+        format!("#!/bin/bash\necho PROJECT_RAN >> {}\n", marker.display()),
+    )
+    .unwrap();
+    let mut project = one_model_cfg(&mock, "mock", "mock", "mock-model");
+    project["session_start"] = json!("project.sh");
+    write_cfg(&dir.join(".tinyhand/config.json"), &project);
+
+    // Run in the project without trusting it.
+    let out = run_cli(&dir, &home, &["hi"], &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+    // The user's script still runs: it is the user's own, not gated by trust.
+    assert!(ran.contains("USER_RAN"), "the user's script did not run: {ran}");
+    // The project script is skipped: the folder is not trusted.
+    assert!(!ran.contains("PROJECT_RAN"), "the untrusted project script ran: {ran}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("skipping the project session script"), "{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn project_session_start_alone_is_not_a_user_script() {
+    let dir = tmpdir("ssprojalone");
+    let home = tmpdir("ssprojalone-home");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let marker = dir.join("marker");
+
+    // Only the project config names a script; there is no user config.
+    std::fs::create_dir_all(dir.join(".tinyhand")).unwrap();
+    std::fs::write(
+        dir.join(".tinyhand/project.sh"),
+        format!("#!/bin/bash\necho PROJECT_RAN >> {}\n", marker.display()),
+    )
+    .unwrap();
+    let mut project = one_model_cfg(&mock, "mock", "mock", "mock-model");
+    project["session_start"] = json!("project.sh");
+    write_cfg(&dir.join(".tinyhand/config.json"), &project);
+
+    // Trust the folder so the project script would run as the project script.
+    let trust = run_cli(&dir, &home, &["--trust", dir.to_str().unwrap()], &[]);
+    assert!(trust.status.success(), "{}", String::from_utf8_lossy(&trust.stderr));
+
+    let out = run_cli(&dir, &home, &["hi"], &[]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+    // The project script ran exactly once, as the project script. It did not
+    // also become the user's script, which would run it a second time. The
+    // project config's session_start names only the project script.
+    assert_eq!(ran.matches("PROJECT_RAN").count(), 1, "the project script ran {ran:?}");
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&home);
