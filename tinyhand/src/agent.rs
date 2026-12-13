@@ -1524,6 +1524,8 @@ pub struct BashOptions<'a> {
     pub strip_env: &'a [String],
     /// The session's env-file variables, added to every command.
     pub env: &'a [(String, String)],
+    /// The session's own folder; a sandboxed command gets a private home in it.
+    pub session_dir: Option<&'a Path>,
     /// Set to true to kill the running command.
     pub cancel: &'a AtomicBool,
     /// Shared slot so a cancel handler can kill the active child.
@@ -1568,7 +1570,11 @@ pub fn exec_bash(
     let mut cmd = if opts.sandbox {
         let exe = std::env::current_exe()?;
         let mut c = Command::new(exe);
-        c.arg("__exec").arg("--cwd").arg(cwd).arg("--").arg(command);
+        c.arg("__exec").arg("--cwd").arg(cwd);
+        if let Some(sd) = opts.session_dir {
+            c.arg("--session-dir").arg(sd);
+        }
+        c.arg("--").arg(command);
         for key in opts.strip_env {
             c.env_remove(key);
         }
@@ -2590,13 +2596,13 @@ impl Agent {
                 #[cfg(not(feature = "sandbox"))]
                 let sandboxed = false;
                 self.bash_calls += 1;
-                let outfile = session_dir(&self.session_path)
-                    .join("out")
-                    .join(format!("{}.txt", self.bash_calls));
+                let sdir = session_dir(&self.session_path);
+                let outfile = sdir.join("out").join(format!("{}.txt", self.bash_calls));
                 let opts = BashOptions {
                     sandbox: sandboxed,
                     strip_env: &self.config.api_key_envs(),
                     env: &self.session_env,
+                    session_dir: Some(sdir.as_path()),
                     cancel: &self.cancel,
                     child_slot: &self.child_slot,
                 };
@@ -3457,7 +3463,7 @@ mod tests {
                 "echo $MY_VAR",
                 10,
                 &outfile,
-                BashOptions { sandbox: false, strip_env: &[], env: &env, cancel: &cancel, child_slot: &slot },
+                BashOptions { sandbox: false, strip_env: &[], env: &env, session_dir: None, cancel: &cancel, child_slot: &slot },
             )
             .unwrap();
             match outcome {
@@ -3731,7 +3737,7 @@ mod tests {
             "echo out; echo err >&2; exit 3",
             120,
             &outfile,
-            BashOptions { sandbox: false, strip_env: &[], env: &[], cancel: &cancel, child_slot: &slot },
+            BashOptions { sandbox: false, strip_env: &[], env: &[], session_dir: None, cancel: &cancel, child_slot: &slot },
         )
         .unwrap();
         match outcome {
@@ -3762,7 +3768,7 @@ mod tests {
             "sleep 30",
             1,
             &outfile,
-            BashOptions { sandbox: false, strip_env: &[], env: &[], cancel: &cancel, child_slot: &slot },
+            BashOptions { sandbox: false, strip_env: &[], env: &[], session_dir: None, cancel: &cancel, child_slot: &slot },
         )
         .unwrap();
         let elapsed = start.elapsed();

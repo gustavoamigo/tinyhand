@@ -580,9 +580,9 @@ Each session is a transcript file plus a folder of supporting files.
   lines are skipped on load.
 * **Session folder:** `<session stem>/` sits next to the transcript. It holds
   `out/<n>.txt` (the full bash outputs, numbered per bash call),
-  `compaction-NNNN.json` archives, `session.env` (§13), and copies of the
-  session-start scripts that ran (`session-start-user.sh` /
-  `session-start-project.sh`, mode 0700, §13).
+  `compaction-NNNN.json` archives, `session.env` (§13), the private home
+  `home/` (§14), and copies of the session-start scripts that ran
+  (`session-start-user.sh` / `session-start-project.sh`, mode 0700, §13).
 * **Rewrites:** compaction rewrites the whole transcript in place (§10).
   Everything else only appends.
 * **Resume:** the CLI resumes with `--session <path>`. ACP uses
@@ -702,6 +702,11 @@ files, never pipes. They get tinyhand's environment plus:
 | `TINYHAND_MCP_SERVERS` | `session/new`'s (or `session/load`'s) `mcpServers` array, as compact JSON exactly as received (`[]` in the CLI or when absent) |
 | `TINYHAND_ENV_FILE` | `<session dir>/session.env`, created empty before the first script runs |
 
+`TINYHAND_SESSION_DIR` lets a script prepare the session's private home,
+`<session dir>/home` (§14). A script that writes
+`$TINYHAND_SESSION_DIR/home/.gitconfig` there gives sandboxed commands a git
+identity.
+
 **Two outputs.**
 
 * **Text:** each script's stdout is cut at 40,000 characters (on a char
@@ -751,6 +756,7 @@ the API keys and the network to reach the model.
 | reads and writes | the session's working folder, `/tmp` | same |
 | reads and writes | the device files `/dev/null` `/dev/zero` `/dev/full` `/dev/tty`, each only when it exists | same |
 | reads and writes | the git work tree root, when the working folder is inside a repository | same |
+| reads and writes | the session's private home, `<session dir>/home` | same |
 | only reads | `/usr` `/bin` `/sbin` `/lib` `/lib64` `/etc` `/dev` | `/usr` `/bin` `/sbin` `/lib` `/etc` `/dev` `/System` `/Library` |
 | can't touch | everything else, including your home folder | same |
 | network | allowed; blocked with `TINYHAND_NET=0` | same |
@@ -761,23 +767,25 @@ a submodule — the git directory it names is granted too, and that directory's
 `commondir`.
 
 Every provider's API key variable is removed from the command's environment.
-The session's `session.env` variables are added after that.
 
-The home folder is denied, so `~/.gitconfig` and `~/.config/git/config` are
-present but unreadable. Git fails when it tries to read them. tinyhand sets
-`GIT_CONFIG_GLOBAL=/dev/null` in a sandboxed command's environment, so git
-skips both files. It does so only when `GIT_CONFIG_GLOBAL` is not already
-set. A session-start script can point it at a file the command can read.
-Unsandboxed commands are unchanged.
+**The private home.** A sandboxed command needs a home folder it can read and
+write. Your real home folder is denied. So tinyhand gives the command a
+private home instead: `<session dir>/home`. It creates the folder when needed
+and grants it read-write. `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and
+`XDG_DATA_HOME` point into it. Git, npm, pip, cargo and the rest then find a
+home they can use. The folder belongs to the session, so a resume keeps it.
+The session's `session.env` variables are applied after these, so a
+session-start script can override any of them. Unsandboxed commands are
+unchanged and keep the real home folder. The real home folder stays denied.
 
-Git still needs an identity. Give it through `session.env`:
-`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
-`GIT_COMMITTER_EMAIL`.
+A session-start script runs unsandboxed and gets `TINYHAND_SESSION_DIR`
+(§13), so it can prepare the private home. To give git an identity, it writes
+`$TINYHAND_SESSION_DIR/home/.gitconfig` with a `[user]` name and email.
 
 **How it works:** for each command, tinyhand starts a copy of itself
-(`tinyhand __exec --cwd <dir> -- <command>`). The copy applies the rules,
-which can't be undone, then replaces itself with `bash -c <command>` (or
-`$TINYHAND_SHELL`).
+(`tinyhand __exec --cwd <dir> --session-dir <dir> -- <command>`). The copy
+creates the private home, applies the rules, which can't be undone, then
+replaces itself with `bash -c <command>` (or `$TINYHAND_SHELL`).
 
 **Failures:** exit 126 if the rules can't be built or applied; 127 if the
 shell can't start. If `TINYHAND_SANDBOX=1` is set but tinyhand was built

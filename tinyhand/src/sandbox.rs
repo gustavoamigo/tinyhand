@@ -77,18 +77,24 @@ fn git_meta_dirs(work_tree: &Path) -> Vec<PathBuf> {
 
 /// Build the capability set for a sandboxed command.
 ///
-/// * Read/Write: the session working directory and `/tmp`.
+/// * Read/Write: the session working directory, `/tmp`, and — when one is
+///   given — the session's private home (`<session dir>/home`).
 /// * Read-only: OS runtime paths.
 /// * Denied by default: everything else, including `$HOME` dotfiles
 ///   (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/tinyhand/`, shell rc files).
 /// * Network: blocked when `TINYHAND_NET=0`.
 #[cfg(feature = "sandbox")]
-pub fn build_capabilities(cwd: &Path) -> nono::Result<nono::CapabilitySet> {
+pub fn build_capabilities(cwd: &Path, private_home: Option<&Path>) -> nono::Result<nono::CapabilitySet> {
     use nono::{AccessMode, CapabilitySet};
 
     let mut caps = CapabilitySet::new();
-    // Read/write: session cwd + /tmp.
-    for (path, mode) in [(cwd, AccessMode::ReadWrite), (Path::new("/tmp"), AccessMode::ReadWrite)] {
+    // Read/write: session cwd + /tmp + the session's private home.
+    let mut readwrite: Vec<(&Path, AccessMode)> =
+        vec![(cwd, AccessMode::ReadWrite), (Path::new("/tmp"), AccessMode::ReadWrite)];
+    if let Some(home) = private_home {
+        readwrite.push((home, AccessMode::ReadWrite));
+    }
+    for (path, mode) in readwrite {
         if path.is_dir() {
             caps = caps.allow_path(path, mode)?;
         }
@@ -135,9 +141,34 @@ pub fn build_capabilities(cwd: &Path) -> nono::Result<nono::CapabilitySet> {
 
 /// Apply the sandbox and replace this process with `bash -c <command>`.
 /// Never returns.
+///
+/// When a session dir is given, the command gets a private home:
+/// `<session dir>/home`, created here (while the process is still
+/// unsandboxed) and granted read-write. `HOME`, `XDG_CONFIG_HOME`,
+/// `XDG_CACHE_HOME` and `XDG_DATA_HOME` point into it. The session's
+/// `session.env` is applied after those, so a session-start script can
+/// override any of them. The real home folder stays denied.
 #[cfg(feature = "sandbox")]
-pub fn run_exec(cwd: &Path, command: &str) -> ! {
-    let caps = match build_capabilities(cwd) {
+pub fn run_exec(cwd: &Path, session_dir: Option<&Path>, command: &str) -> ! {
+    let private_home = session_dir.map(|d| d.join("home"));
+    if let Some(home) = &private_home {
+        for dir in [
+            home.to_path_buf(),
+            home.join(".config"),
+            home.join(".cache"),
+            home.join(".local/share"),
+        ] {
+            let _ = std::fs::create_dir_all(dir);
+        }
+    }
+    // Read before the sandbox is applied; applied after the private-home
+    // variables below, so a session-start script wins.
+    let session_env = match session_dir {
+        Some(d) => crate::agent::read_session_env(d).unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    let caps = match build_capabilities(cwd, private_home.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("tinyhand __exec: cannot build sandbox policy: {e}");
@@ -148,21 +179,22 @@ pub fn run_exec(cwd: &Path, command: &str) -> ! {
         eprintln!("tinyhand __exec: cannot apply sandbox: {e}");
         std::process::exit(126);
     }
-    // The home folder is denied, so a `~/.gitconfig` is present but
-    // unreadable and git treats that as fatal. Point git's global config at
-    // `/dev/null` so it skips `~/.gitconfig` and `~/.config/git/config` —
-    // unless the environment already names one (tinyhand's environment or the
-    // session's `session.env`), so a session-start script can direct git at a
-    // file it can read. Only sandboxed commands get this.
-    if std::env::var("GIT_CONFIG_GLOBAL").is_err() {
-        std::env::set_var("GIT_CONFIG_GLOBAL", "/dev/null");
+    if let Some(home) = &private_home {
+        std::env::set_var("HOME", home);
+        std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+        std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
+        std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
+        for (k, v) in &session_env {
+            std::env::set_var(k, v);
+        }
     }
     exec_shell(cwd, command)
 }
 
 /// Fallback when built without the sandbox feature: just run the command.
+/// No private home: unsandboxed commands keep the real home folder.
 #[cfg(not(feature = "sandbox"))]
-pub fn run_exec(cwd: &Path, command: &str) -> ! {
+pub fn run_exec(cwd: &Path, _session_dir: Option<&Path>, command: &str) -> ! {
     exec_shell(cwd, command)
 }
 
@@ -187,7 +219,7 @@ mod tests {
     #[cfg(feature = "sandbox")]
     fn capability_set_covers_cwd_tmp_and_readonly_paths() {
         let dir = std::env::temp_dir();
-        let caps = build_capabilities(&dir).unwrap();
+        let caps = build_capabilities(&dir, None).unwrap();
         // The set must at least mention cwd and /tmp; exact internals are
         // nono's business, but we can assert the builder succeeded and the
         // platform supports enforcement.

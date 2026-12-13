@@ -358,46 +358,71 @@ fn exec_sandbox_write_outside_the_granted_folders_fails() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// A denied HOME that also holds a `~/.gitconfig` and an XDG
-/// `~/.config/git/config`. The sandbox denies the home, so both files are
-/// present but unreadable — the case that made git fail before the
-/// `GIT_CONFIG_GLOBAL` fix.
+// -- the session's private home ---------------------------------------------
+
+/// A denied HOME that holds the git files a real machine has: `~/.gitconfig`,
+/// `~/.config/git/config`, `~/.config/git/ignore` and
+/// `~/.config/git/attributes`. The sandbox denies the home, so all four are
+/// present but unreadable — the case that made git fail before the private
+/// home existed.
 #[cfg(feature = "sandbox")]
-fn denied_home_with_gitconfig(tag: &str) -> std::path::PathBuf {
+fn denied_home_with_git_files(tag: &str) -> std::path::PathBuf {
     let home = denied_home(tag);
     std::fs::write(
         home.join(".gitconfig"),
-        "[user]\n\tname = Home User\n\temail = home@invalid\n",
+        "[user]\n\tname = Real Home User\n\temail = real@home.invalid\n",
     )
     .unwrap();
-    let xdg = home.join(".config").join("git");
-    std::fs::create_dir_all(&xdg).unwrap();
+    let git = home.join(".config").join("git");
+    std::fs::create_dir_all(&git).unwrap();
     std::fs::write(
-        xdg.join("config"),
-        "[user]\n\tname = XDG User\n\temail = xdg@invalid\n",
+        git.join("config"),
+        "[user]\n\tname = Real XDG User\n\temail = realxdg@home.invalid\n",
     )
     .unwrap();
+    std::fs::write(git.join("ignore"), "ignored-by-real-home\n").unwrap();
+    std::fs::write(git.join("attributes"), "* -crlf\n").unwrap();
     home
+}
+
+/// A session folder under `/var/tmp` (a denied path), so its private home
+/// `<session dir>/home` is reachable only through the sandbox's explicit
+/// read-write grant. The private home is created here; the test writes into
+/// it before the sandboxed command runs.
+#[cfg(feature = "sandbox")]
+fn private_session(tag: &str) -> std::path::PathBuf {
+    let sdir = std::path::Path::new("/var/tmp")
+        .join(format!("th-sbx-sess-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sdir);
+    std::fs::create_dir_all(sdir.join("home")).unwrap();
+    sdir
 }
 
 #[cfg(feature = "sandbox")]
 #[test]
-fn exec_sandbox_git_works_with_an_unreadable_gitconfig() {
-    let dir = tmpdir("gitcfg");
-    let home = denied_home_with_gitconfig("gitcfg");
+fn exec_sandbox_private_home_git_from_a_subfolder() {
+    let dir = tmpdir("phgit");
+    let real_home = denied_home_with_git_files("phgit");
+    let sdir = private_session("phgit");
     let repo = dir.join("repo");
     let sub = repo.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
-    assert!(run_git(&repo, &home, &["init", "-q", "-b", "master"]).status.success());
+    assert!(run_git(&repo, &real_home, &["init", "-q", "-b", "master"]).status.success());
     std::fs::write(repo.join("hello.txt"), "hello\n").unwrap();
+    // The identity lives in the private home, not the denied real home.
+    std::fs::write(
+        sdir.join("home").join(".gitconfig"),
+        "[user]\n\tname = Private Home User\n\temail = private@home.invalid\n",
+    )
+    .unwrap();
 
-    // The home is denied, so ~/.gitconfig and ~/.config/git/config exist but
-    // are unreadable. run_exec points GIT_CONFIG_GLOBAL at /dev/null, so git
-    // skips both and status/add/commit succeed (identity from the environment).
+    // HOME points at the real home (as on a real machine), but the sandboxed
+    // command gets the private home, so git reads its `.gitconfig` and the
+    // denied real-home files are never touched.
     let out = Command::new(tinyhand_bin())
-        .args(["__exec", "--cwd", sub.to_str().unwrap(), "--"])
-        .arg("git status --porcelain && echo STATUS_OK; git add ../hello.txt && echo ADD_OK; GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@x GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@x git commit -q -m init && echo COMMIT_OK")
-        .env("HOME", home.to_str().unwrap())
+        .args(["__exec", "--cwd", sub.to_str().unwrap(), "--session-dir", sdir.to_str().unwrap(), "--"])
+        .arg("git status --porcelain && echo STATUS_OK; git add -A && echo ADD_OK; git commit -qm init && echo COMMIT_OK; git log -1 --format=%an")
+        .env("HOME", real_home.to_str().unwrap())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -409,28 +434,39 @@ fn exec_sandbox_git_works_with_an_unreadable_gitconfig() {
     assert!(stdout.contains("STATUS_OK"), "git status failed: {stdout} {stderr}");
     assert!(stdout.contains("ADD_OK"), "git add failed: {stdout} {stderr}");
     assert!(stdout.contains("COMMIT_OK"), "git commit failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains("Private Home User"),
+        "identity did not come from the private home: {stdout} {stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&real_home);
+    let _ = std::fs::remove_dir_all(&sdir);
 }
 
 #[cfg(feature = "sandbox")]
 #[test]
-fn exec_sandbox_git_works_in_a_worktree_with_an_unreadable_gitconfig() {
-    let dir = tmpdir("gitcfgwt");
-    let home = denied_home_with_gitconfig("gitcfgwt");
+fn exec_sandbox_private_home_git_in_a_worktree() {
+    let dir = tmpdir("phgitwt");
+    let real_home = denied_home_with_git_files("phgitwt");
+    let sdir = private_session("phgitwt");
     let main = dir.join("main");
     let wt = dir.join("wt");
     std::fs::create_dir_all(&main).unwrap();
-    assert!(run_git(&main, &home, &["init", "-q", "-b", "master"]).status.success());
+    assert!(run_git(&main, &real_home, &["init", "-q", "-b", "master"]).status.success());
     std::fs::write(main.join("f.txt"), "init\n").unwrap();
-    assert!(run_git(&main, &home, &["add", "f.txt"]).status.success());
-    assert!(run_git(&main, &home, &["commit", "-q", "-m", "init"]).status.success());
-    assert!(run_git(&main, &home, &["worktree", "add", wt.to_str().unwrap()]).status.success());
+    assert!(run_git(&main, &real_home, &["add", "f.txt"]).status.success());
+    assert!(run_git(&main, &real_home, &["commit", "-q", "-m", "init"]).status.success());
+    assert!(run_git(&main, &real_home, &["worktree", "add", wt.to_str().unwrap()]).status.success());
+    std::fs::write(
+        sdir.join("home").join(".gitconfig"),
+        "[user]\n\tname = Private Home User\n\temail = private@home.invalid\n",
+    )
+    .unwrap();
 
     let out = Command::new(tinyhand_bin())
-        .args(["__exec", "--cwd", wt.to_str().unwrap(), "--"])
-        .arg("git status --porcelain && echo STATUS_OK; echo change >> f.txt && git add f.txt && GIT_AUTHOR_NAME=T GIT_AUTHOR_EMAIL=t@x GIT_COMMITTER_NAME=T GIT_COMMITTER_EMAIL=t@x git commit -q -m second && echo WT_COMMIT_OK")
-        .env("HOME", home.to_str().unwrap())
+        .args(["__exec", "--cwd", wt.to_str().unwrap(), "--session-dir", sdir.to_str().unwrap(), "--"])
+        .arg("git status --porcelain && echo STATUS_OK; echo change >> f.txt && git add f.txt && echo ADD_OK; git commit -qm second && echo COMMIT_OK; git log -1 --format=%an")
+        .env("HOME", real_home.to_str().unwrap())
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -439,40 +475,26 @@ fn exec_sandbox_git_works_in_a_worktree_with_an_unreadable_gitconfig() {
         eprintln!("skipping: sandbox unsupported on this kernel: {stderr}");
         return;
     }
-    assert!(stdout.contains("STATUS_OK"), "worktree git status failed: {stdout} {stderr}");
-    assert!(stdout.contains("WT_COMMIT_OK"), "worktree git failed: {stdout} {stderr}");
+    assert!(stdout.contains("STATUS_OK"), "git status failed: {stdout} {stderr}");
+    assert!(stdout.contains("ADD_OK"), "git add failed: {stdout} {stderr}");
+    assert!(stdout.contains("COMMIT_OK"), "git commit failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains("Private Home User"),
+        "identity did not come from the private home: {stdout} {stderr}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&real_home);
+    let _ = std::fs::remove_dir_all(&sdir);
 }
 
 #[cfg(feature = "sandbox")]
 #[test]
-fn exec_sandbox_respects_a_pre_set_git_config_global() {
-    let dir = tmpdir("gitcfgenv");
-    let home = denied_home_with_gitconfig("gitcfgenv");
-    let repo = dir.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    assert!(run_git(&repo, &home, &["init", "-q", "-b", "master"]).status.success());
-    std::fs::write(repo.join("f.txt"), "init\n").unwrap();
-    assert!(run_git(&repo, &home, &["add", "f.txt"]).status.success());
-    assert!(run_git(&repo, &home, &["commit", "-q", "-m", "init"]).status.success());
-    // A readable git config inside the repository.
-    let cfg = repo.join("session-gitconfig");
-    std::fs::write(
-        &cfg,
-        "[user]\n\tname = Session Config\n\temail = session@config.invalid\n",
-    )
-    .unwrap();
-
-    // A session-start script can set GIT_CONFIG_GLOBAL in session.env; those
-    // variables reach __exec as environment variables (exec_bash adds them),
-    // so setting it here is that path. run_exec must not override it, and git
-    // takes the identity from the file it names.
+fn exec_sandbox_echoes_the_private_home() {
+    let dir = tmpdir("phhome");
+    let sdir = private_session("phhome");
     let out = Command::new(tinyhand_bin())
-        .args(["__exec", "--cwd", repo.to_str().unwrap(), "--"])
-        .arg("echo change >> f.txt && git add f.txt && git commit -q -m second && git log -1 --format=%an")
-        .env("HOME", home.to_str().unwrap())
-        .env("GIT_CONFIG_GLOBAL", cfg.to_str().unwrap())
+        .args(["__exec", "--cwd", dir.to_str().unwrap(), "--session-dir", sdir.to_str().unwrap(), "--"])
+        .arg("echo $HOME")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -481,10 +503,119 @@ fn exec_sandbox_respects_a_pre_set_git_config_global() {
         eprintln!("skipping: sandbox unsupported on this kernel: {stderr}");
         return;
     }
+    assert_eq!(stdout.trim(), sdir.join("home").to_str().unwrap(), "stdout: {stdout} {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&sdir);
+}
+
+#[cfg(feature = "sandbox")]
+#[test]
+fn exec_sandbox_write_to_home_lands_in_the_private_home() {
+    let dir = tmpdir("phwrite");
+    let sdir = private_session("phwrite");
+    let out = Command::new(tinyhand_bin())
+        .args(["__exec", "--cwd", dir.to_str().unwrap(), "--session-dir", sdir.to_str().unwrap(), "--"])
+        .arg("echo hi > ~/marker.txt && echo WRITE_OK")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(126) {
+        eprintln!("skipping: sandbox unsupported on this kernel: {stderr}");
+        return;
+    }
+    assert!(stdout.contains("WRITE_OK"), "write to ~ failed: {stdout} {stderr}");
+    let marker = sdir.join("home").join("marker.txt");
+    assert!(marker.is_file(), "the file did not land in the private home");
+    assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), "hi");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&sdir);
+}
+
+#[cfg(feature = "sandbox")]
+#[test]
+fn exec_sandbox_real_home_stays_unreadable() {
+    let dir = tmpdir("phread");
+    let real_home = denied_home_with_git_files("phread");
+    std::fs::write(real_home.join("secret.txt"), "top-secret-content").unwrap();
+    let sdir = private_session("phread");
+    // The private home is set up, but the real home's files stay denied.
+    let out = Command::new(tinyhand_bin())
+        .args(["__exec", "--cwd", dir.to_str().unwrap(), "--session-dir", sdir.to_str().unwrap(), "--"])
+        .arg(format!(
+            "cat {} 2>/dev/null && echo REAL_READ_OK || echo REAL_READ_BLOCKED",
+            real_home.join("secret.txt").display()
+        ))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(126) {
+        eprintln!("skipping: sandbox unsupported on this kernel: {stderr}");
+        return;
+    }
+    assert!(stdout.contains("REAL_READ_BLOCKED"), "stdout: {stdout}");
+    assert!(!stdout.contains("top-secret-content"), "real home content leaked: {stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&real_home);
+    let _ = std::fs::remove_dir_all(&sdir);
+}
+
+#[cfg(feature = "sandbox")]
+#[test]
+fn exec_sandbox_session_env_home_wins() {
+    let dir = tmpdir("phenv");
+    let sdir = private_session("phenv");
+    // A session-start script can set HOME in session.env; it is applied after
+    // the private-home variables, so it wins.
+    std::fs::write(sdir.join("session.env"), "HOME=/custom/home\n").unwrap();
+    let out = Command::new(tinyhand_bin())
+        .args(["__exec", "--cwd", dir.to_str().unwrap(), "--session-dir", sdir.to_str().unwrap(), "--"])
+        .arg("echo $HOME")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.code() == Some(126) {
+        eprintln!("skipping: sandbox unsupported on this kernel: {stderr}");
+        return;
+    }
+    assert_eq!(stdout.trim(), "/custom/home", "stdout: {stdout} {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&sdir);
+}
+
+#[cfg(feature = "sandbox")]
+#[test]
+fn unsandboxed_commands_keep_the_real_home() {
+    let dir = tmpdir("unsbx");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let real_home = dir.join("realhome");
+    std::fs::create_dir_all(&real_home).unwrap();
+    let mock = common::MockProvider::start(vec![
+        bash_response("c1", "echo $HOME"),
+        text_response("done"),
+    ]);
+    let config = write_config(&dir, &mock.config_json());
+    // TINYHAND_SANDBOX unset: the command runs unsandboxed and keeps the real
+    // home; the private home is a sandbox-only feature.
+    let out = Command::new(tinyhand_bin())
+        .args(["--session", work.join("s.jsonl").to_str().unwrap(), "run"])
+        .current_dir(&work)
+        .env("TINYHAND_CONFIG", &config)
+        .env("HOME", &real_home)
+        .env_remove("TINYHAND_SANDBOX")
+        .env_remove("TINYHAND_MODEL")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let msgs = common::read_jsonl(&work.join("s.jsonl"));
+    let tool_msg = msgs.iter().find(|m| m["role"] == "tool").expect("tool message");
+    let content = tool_msg["content"].as_str().unwrap();
     assert!(
-        stdout.contains("Session Config"),
-        "the pre-set GIT_CONFIG_GLOBAL was not used: {stdout} {stderr}"
+        content.contains(real_home.to_str().unwrap()),
+        "unsandboxed command did not see the real home: {content}"
     );
     let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&home);
 }

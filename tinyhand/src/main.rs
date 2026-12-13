@@ -26,6 +26,7 @@ fn main() {
     // Internal self-re-exec target for sandboxed bash (M3).
     if args.first().map(String::as_str) == Some("__exec") {
         let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut session_dir: Option<PathBuf> = None;
         let mut command: Option<String> = None;
         let mut it = args.into_iter().skip(1);
         while let Some(a) = it.next() {
@@ -33,6 +34,11 @@ fn main() {
                 "--cwd" => {
                     if let Some(d) = it.next() {
                         cwd = PathBuf::from(d);
+                    }
+                }
+                "--session-dir" => {
+                    if let Some(d) = it.next() {
+                        session_dir = Some(PathBuf::from(d));
                     }
                 }
                 "--" => {
@@ -47,7 +53,7 @@ fn main() {
             }
         }
         let command = command.unwrap_or_default();
-        sandbox::run_exec(&cwd, &command);
+        sandbox::run_exec(&cwd, session_dir.as_deref(), &command);
     }
 
     if args.iter().any(|a| a == "--acp") {
