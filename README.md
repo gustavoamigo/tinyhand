@@ -1,10 +1,10 @@
 # tinyhand
 
-A minimalist, headless coding agent harness in Rust: file-backed state
-(`context.jsonl`), blocking I/O, a handful of tools (`bash`, `view_image`,
-and `ask_user` under ACP form elicitation), and every model-visible text in
-`tinyhand/prompts/`. The full reference is [SPEC.md](SPEC.md); this README
-is the user's start.
+tinyhand is a minimalist, headless coding agent harness in Rust. It keeps
+its state in files (`context.jsonl`) and uses blocking I/O. The model gets a
+handful of tools: `bash`, `view_image`, and `ask_user` under ACP form
+elicitation. Every model-visible text lives in `tinyhand/prompts/`. The full
+reference is [SPEC.md](SPEC.md); this README is the user's start.
 
 * **Core harness** (`tinyhand/`): the agent loop over `ureq` + `serde_json`
   + `std::thread` — no async runtime.
@@ -23,8 +23,8 @@ cargo build --release --features sandbox   # with the embedded nono sandbox
 cargo build --release -p mcp-cli           # the companion MCP CLI
 ```
 
-Binaries land in `target/release/` (~2.7 MB on x86_64 Linux; the release
-profile is size-optimized: `opt-level = "z"`, fat LTO, stripped).
+Binaries land in `target/release/`. The binary is ~2.7 MB on x86_64 Linux.
+The release profile is size-optimized: `opt-level = "z"`, fat LTO, stripped.
 
 A fully static binary is built in an Alpine container — the verified route
 (`docker` works the same way):
@@ -53,8 +53,8 @@ tinyhand                                    # interactive REPL (stdin loop)
 tinyhand --acp                              # ACP v1 agent over stdio
 ```
 
-A session is an append-only JSONL file (`.tinyhand/sessions/<id>.jsonl` by
-default); its path is announced on stderr, and sub-agents are just
+A session is an append-only JSONL file, `.tinyhand/sessions/<id>.jsonl` by
+default. Its path is announced on stderr. Sub-agents are just
 `tinyhand "<subtask>"` (optionally `-m qwen`) invoked from `bash`.
 
 ## Configure
@@ -84,15 +84,23 @@ variables named by `api_key_env`.
 }
 ```
 
-Common keys: per-model `reasoning_effort`, `max_output_tokens`,
-`context_window` and `send_reasoning`; global `bash_timeout_s` (120),
-`request_timeout_s` (1800), `compaction` (on by default; `estimate`
-`"usage"` measures with the provider-reported sizes, `"chars"` is the pure
-character estimate), `system_prompt_file`, `environment_file` and
-`session_start`. Environment overrides: `TINYHAND_MODEL`, `TINYHAND_SHELL`,
-`TINYHAND_SANDBOX`, `TINYHAND_NET`.
+Common keys:
 
-A project session script (`.tinyhand/session.sh` in a folder, or the file `session_start` names) runs only when you trust that folder with `tinyhand --trust`. Trust covers the script file only — not the other files it reads from the repository.
+* Per model: `reasoning_effort`, `max_output_tokens`, `context_window` and
+  `send_reasoning`.
+* Global: `bash_timeout_s` (120), `request_timeout_s` (1800), `compaction`
+  (on by default), `system_prompt_file`, `environment_file` and
+  `session_start`.
+* `compaction.estimate` is `"usage"` or `"chars"`. `"usage"` measures with
+  the provider-reported sizes; `"chars"` is the pure character estimate.
+
+Environment overrides: `TINYHAND_MODEL`, `TINYHAND_SHELL`, `TINYHAND_SANDBOX`,
+`TINYHAND_NET`.
+
+A project session script is `.tinyhand/session.sh` in a folder, or the file
+`session_start` names. It runs only when you trust that folder with
+`tinyhand --trust`. Trust covers the script file only — not the other files
+it reads from the repository.
 
 Every key with its default, and every environment variable: [SPEC.md §4](SPEC.md#4-configuration-configrs).
 
@@ -104,6 +112,6 @@ Every key with its default, and every environment variable: [SPEC.md §4](SPEC.m
 * Session files and folders: [SPEC.md §11](SPEC.md#11-session-files--folders)
 * ACP, every method: [SPEC.md §12](SPEC.md#12-acp-frontend-acrs)
 * The session-start script: [SPEC.md §13](SPEC.md#13-the-session-start-script)
-* The sandbox: [SPEC.md §14](SPEC.md#14-sandbox-sandboxrs---features-sandbox)
+* The sandbox: [SPEC.md §14](SPEC.md#14-sandbox)
 * mcp-cli: [SPEC.md §15](SPEC.md#15-companion-binary-mcp-cli)
 * Agent skills: [SPEC.md §16](SPEC.md#16-agent-skills-skillmd)

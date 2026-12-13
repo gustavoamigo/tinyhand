@@ -1,37 +1,40 @@
 # `tinyhand` Technical Specification
 
 This is the reference for what `tinyhand` does now, written from the code.
-It replaces the original design brief; where that brief promised something
-the code does not do, §17 lists it.
 
 ## 1. Overview & Design Principles
 
 `tinyhand` is a minimalist, headless coding agent harness written in Rust.
-It follows the Unix philosophy: file-backed state (`context.jsonl`),
-blocking I/O, and zero framework bloat.
+You hand it a task; it works through tools on disk and reports back. It
+follows the Unix philosophy: file-backed state (`context.jsonl`), blocking
+I/O, and zero framework bloat.
 
-### Core Tenets
+Six design principles shape the whole tool.
 
-* **Few tools, all on disk:** the model acts through `bash`, `view_image`,
-  and — only when an ACP client advertises form elicitation — `ask_user`.
-  Their schemas live in `tinyhand/prompts/tools.json`.
-* **Zero upfront token tax:** MCP servers and Agent Skills (`SKILL.md`) are
+* **Few tools, all on disk.** The model acts through `bash` and `view_image`.
+  It also gets `ask_user`, but only when an ACP client advertises form
+  elicitation. Their schemas live in `tinyhand/prompts/tools.json`.
+* **Zero upfront token tax.** MCP servers and Agent Skills (`SKILL.md`) are
   never pre-loaded into the tool schema. The first message carries the
-  mcp-cli line only when mcp-cli would find a config (§6); the model
+  mcp-cli line only when mcp-cli would find a config (§6). The model
   discovers and invokes MCP servers and skills on demand via `bash`.
-* **Blocking core:** synchronous I/O (`ureq` v3 + `serde_json`) and
-  `std::thread` — no `tokio` or async runtime in the core harness.
-* **Isolated workspace:** the async companion (`mcp-cli`, via `rmcp` +
-  `tokio`) lives in a separate Cargo workspace member, so `tinyhand` stays
+* **Blocking core.** The core harness uses synchronous I/O (`ureq` v3 +
+  `serde_json`) and `std::thread`. There is no `tokio` or async runtime in
+  the core harness.
+* **Isolated workspace.** The async companion (`mcp-cli`, via `rmcp` +
+  `tokio`) lives in a separate Cargo workspace member. This keeps `tinyhand`
   fast to compile and small to distribute.
-* **Prompts are files:** every model-visible text lives under
-  `tinyhand/prompts/` and is loaded with `include_str!`; nothing the model
+* **Prompts are files.** Every model-visible text lives under
+  `tinyhand/prompts/` and is loaded with `include_str!`. Nothing the model
   sees is written in the Rust code (§5).
-* **Small binary:** the release profile is size-optimized (`opt-level = "z"`,
-  fat LTO, `strip`, `panic = "abort"`); ~2.7 MB on x86_64 Linux, and fully
-  static with the Alpine container build (§2).
+* **Small binary.** The release profile is size-optimized: `opt-level = "z"`,
+  fat LTO, `strip`, `panic = "abort"`. The binary is ~2.7 MB on x86_64
+  Linux, and fully static with the Alpine container build (§2).
 
 ## 2. Repository & Workspace Layout
+
+The workspace holds two crates: `tinyhand`, the agent, and `mcp-cli`, the
+companion. Here is the layout.
 
 ```
 tinyhand/
@@ -57,8 +60,9 @@ tinyhand/
     └── src/main.rs             # list/info/grep/call + lazy daemon
 ```
 
-The repo also ships `.tinyhand/config.json` (a local model server used by
-the e2e tests) and `.agents/skills/mcp-cli/SKILL.md` (§16).
+The repo also ships two files of its own. `.tinyhand/config.json` points at
+a local model server used by the e2e tests. `.agents/skills/mcp-cli/SKILL.md`
+documents the mcp-cli surface (§16).
 
 ### Root `Cargo.toml`
 
@@ -86,8 +90,8 @@ cargo build --release -p mcp-cli           # the companion MCP CLI
 
 Binaries land in `target/release/`. The default gnu build is ~2.7 MB on
 x86_64 Linux and dynamically linked. The verified route to a fully static
-binary is an Alpine container build (the benchmark rig builds its static
-binary this way; `docker` works the same):
+binary is an Alpine container build. The benchmark rig builds its static
+binary this way; `docker` works the same.
 
 ```bash
 podman run --rm -v "$PWD":/src:Z -v "$HOME/.cargo/registry":/usr/local/cargo/registry:Z -w /src \
@@ -96,12 +100,15 @@ podman run --rm -v "$PWD":/src:Z -v "$HOME/.cargo/registry":/usr/local/cargo/reg
 # -> target/alpine/release/tinyhand, static-pie, about 2.8 MB
 ```
 
-A host musl build (`rustup target add x86_64-unknown-linux-musl` plus a
-musl C compiler for the TLS stack's C code) is an untested alternative;
-it failed on this host on glibc's `__isoc23_sscanf`/`__isoc23_strtol`
-symbols.
+A host musl build is an untested alternative. It needs
+`rustup target add x86_64-unknown-linux-musl` plus a musl C compiler for the
+TLS stack's C code. It failed on this host on glibc's `__isoc23_sscanf` and
+`__isoc23_strtol` symbols.
 
 ## 3. Command Line & REPL (`main.rs`)
+
+`tinyhand` runs from the command line. It can run a single turn, read prompts
+from a terminal, or serve the ACP protocol. These are the entry points.
 
 ```
 tinyhand "<prompt>"                       # single-shot turn
@@ -115,75 +122,79 @@ tinyhand --untrust [path]                 # remove that trust
 tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
 ```
 
-* **Config and model:** the config is loaded (§4); a load error or an
-  unresolvable model alias fails the process with `tinyhand: <error>` on
-  stderr and exit 1. `-m`/`--model` beats `$TINYHAND_MODEL`, which beats
-  `default_model`.
+* **Config and model:** tinyhand loads a config (§4). A load error, or a
+  model alias it cannot resolve, fails the process. It prints
+  `tinyhand: <error>` on stderr and exits 1. `-m`/`--model` beats
+  `$TINYHAND_MODEL`. `$TINYHAND_MODEL` beats `default_model`.
 * **Config file (`--config`):** `--config <path>` names the config file for
-  this run and beats `$TINYHAND_CONFIG`, `./.tinyhand/config.json` and
-  `~/.config/tinyhand/config.json` (§4); tinyhand never falls back to
-  another config when it is given. A relative path resolves against the
-  directory tinyhand was started in; paths inside the file
-  (`system_prompt_file`, `environment_file`, `session_start`) still resolve
-  against the config file's own directory. It works with every mode —
+  this run. It beats `$TINYHAND_CONFIG`, `./.tinyhand/config.json` and
+  `~/.config/tinyhand/config.json` (§4). When it is given, tinyhand never
+  falls back to another config. A relative path resolves against the
+  directory tinyhand was started in. Paths inside the file still resolve
+  against the config file's own directory: `system_prompt_file`,
+  `environment_file` and `session_start`. It works with every mode —
   single-shot, REPL, `--acp` and resume (`--session`). A missing or
-  unreadable file, or `--config` without a path, fails the process with an
-  error naming the option and the path. The file is the user's choice, like
-  `$TINYHAND_CONFIG`: `session_start` is allowed in it, and
-  `trusted_folders` is still honoured only in
-  `~/.config/tinyhand/config.json`; `--trust`/`--untrust` keep writing only
-  the user config whatever `--config` says.
-* **Session path:** `--session <path>` targets a specific `context.jsonl`;
-  otherwise a fresh one is created under `<cwd>/.tinyhand/sessions/` (§11).
+  unreadable file is an error, and so is `--config` without a path. The
+  error names the option and the path. The file is the user's choice, like
+  `$TINYHAND_CONFIG`. `session_start` is allowed in it. `trusted_folders` is
+  still honoured only in `~/.config/tinyhand/config.json`. `--trust` and
+  `--untrust` keep writing only the user config, whatever `--config` says.
+* **Session path:** `--session <path>` targets a specific `context.jsonl`.
+  Otherwise a fresh one is created under `<cwd>/.tinyhand/sessions/` (§11).
   The path is announced on stderr (`tinyhand: session: <path>`) so the
   session can be resumed.
-* **Single-shot:** with a prompt argument, one turn runs; a turn error is
+* **Single-shot:** with a prompt argument, one turn runs. A turn error is
   printed to stderr and the process exits 1.
-* **REPL:** with no prompt argument, lines are read from stdin; empty lines
-  are skipped, `exit`/`quit` end the session, and a turn error is printed
-  (`tinyhand: <error>`) without ending the REPL. The same `Agent` (and its
-  usage baseline, §10) is reused across turns.
-* **Frontend:** the CLI prints assistant text to stdout; tool calls and
-  results go to stderr (`[tool] <name> <arguments>` and a 200-character
-  `[result]` preview). The cancel flag is reset before every turn.
+* **REPL:** with no prompt argument, lines are read from stdin. Empty lines
+  are skipped. `exit`/`quit` end the session. A turn error is printed
+  (`tinyhand: <error>`) without ending the REPL. The same `Agent` is reused
+  across turns, along with its usage baseline (§10).
+* **Frontend:** the CLI prints assistant text to stdout. Tool calls and
+  results go to stderr: `[tool] <name> <arguments>` and a 200-character
+  `[result]` preview. The cancel flag is reset before every turn.
 * **Folder trust:** `--trust [path]` records the folder's project session
-  script in the user config's `trusted_folders` (§13) and prints the folder,
-  script and hash; `--untrust [path]` removes the entry. Both need no config
+  script in the user config's `trusted_folders` (§13). It prints the folder,
+  script and hash. `--untrust [path]` removes the entry. Both need no config
   or model and exit after printing. Before a CLI session starts — single-shot
-  or REPL — when stdin is a terminal and an untrusted or changed project
-  script is found, tinyhand asks once on stderr (`Run this folder's session
-  script? [y/N]`); `y`/`yes` saves the trust and runs the script, anything
-  else skips it. With no terminal it never asks, and under ACP it never asks.
-* **`__exec`:** the internal sandboxed self-re-exec target (§14); it never
+  or REPL — tinyhand looks for a project script. If stdin is a terminal and
+  the script is untrusted or changed, tinyhand asks once on stderr:
+  `Run this folder's session script? [y/N]`. `y`/`yes` saves the trust and
+  runs the script. Anything else skips it. With no terminal it never asks.
+  Under ACP it never asks.
+* **`__exec`:** the internal sandboxed self-re-exec target (§14). It never
   loads a config or runs an agent.
 
 ## 4. Configuration (`config.rs`)
 
-`--config <path>` (§3) names the config file for this run and beats every
-candidate below; when it is given, tinyhand never falls back to another
+tinyhand reads its settings from one JSON file. The file names the model
+providers and their endpoints, the default model, and the timeouts. This is
+how the file is found, and what it can hold.
+
+`--config <path>` (§3) names the config file for this run. It beats every
+candidate below. When it is given, tinyhand never falls back to another
 config. Otherwise the first existing candidate wins, in precedence order:
 
 1. `$TINYHAND_CONFIG` (when set and non-empty)
 2. `./.tinyhand/config.json` (project-local)
 3. `~/.config/tinyhand/config.json` (user-global)
 
-A file named by `--config` is the user's choice, like `$TINYHAND_CONFIG`: it
-is not a project config, so `session_start` is allowed in it, and
+A file named by `--config` is the user's choice, like `$TINYHAND_CONFIG`. It
+is not a project config, so `session_start` is allowed in it.
 `trusted_folders` is still honoured only in
-`~/.config/tinyhand/config.json`. A relative `--config` path resolves
-against the directory tinyhand was started in; the paths inside the file
-(`system_prompt_file`, `environment_file`, `session_start`) still resolve
-against the config file's own directory. A missing or unreadable file, or
-`--config` without a path, is an error naming the option and the path. It
-works with every mode — single-shot, REPL, `--acp` and resume
-(`--session`); `--trust`/`--untrust` keep writing only the user config
+`~/.config/tinyhand/config.json`. A relative `--config` path resolves against
+the directory tinyhand was started in. The paths inside the file still
+resolve against the config file's own directory: `system_prompt_file`,
+`environment_file` and `session_start`. A missing or unreadable file is an
+error, and so is `--config` without a path. The error names the option and
+the path. It works with every mode — single-shot, REPL, `--acp` and resume
+(`--session`). `--trust` and `--untrust` keep writing only the user config,
 whatever `--config` says.
 
-When no candidate exists, loading yields an empty config: the CLI then
-fails at model resolution with guidance, and the ACP frontend runs with an
-empty config (sessions fail until a model is set). Plain JSON adds no
+When no candidate exists, loading yields an empty config. The CLI then fails
+at model resolution with guidance. The ACP frontend runs with an empty
+config; its sessions fail until a model is set. Plain JSON adds no
 dependencies (`serde_json` is already required). Providers and models are
-separate so several models can share one endpoint, and secrets stay in
+separate, so several models can share one endpoint. Secrets stay in
 environment variables named by `api_key_env`.
 
 ```json
@@ -234,10 +245,10 @@ environment variables named by `api_key_env`.
 | `compaction.estimate` | `"usage"` | `"usage"` measures with the provider-reported prompt sizes; `"chars"` is the pure character estimate (§10) |
 | `compaction.keep_context` | `true` | Keep the first message's leading `<context>` block across a compaction (§10) |
 
-Relative config paths (`system_prompt_file`, `environment_file`,
-`session_start`) resolve against the config file's directory; absolute
-paths pass through. Every provider's `api_key_env` name is collected for
-the sandbox's env stripping (§14).
+Relative config paths resolve against the config file's directory; absolute
+paths pass through. The relative keys are `system_prompt_file`,
+`environment_file` and `session_start`. Every provider's `api_key_env` name
+is collected for the sandbox's env stripping (§14).
 
 ### Environment overrides
 
@@ -249,17 +260,17 @@ the sandbox's env stripping (§14).
 | `TINYHAND_SANDBOX` | `0` | `1` enforces the embedded `nono` sandbox on bash calls (§14) |
 | `TINYHAND_NET` | `1` | `0` blocks network inside the sandbox (§14) |
 
-`MCP_CONFIG_PATH` is not a tinyhand key, but it drives the first message's
-mcp-cli line (§6) and mcp-cli's own config search (§15). The
-`TINYHAND_CWD`, `TINYHAND_SESSION_DIR`, `TINYHAND_MODE`, `TINYHAND_CLIENT`,
-`TINYHAND_MODEL` (script), `TINYHAND_MCP_SERVERS` and `TINYHAND_ENV_FILE`
-variables belong to the session-start script only (§13); none of them
+`MCP_CONFIG_PATH` is not a tinyhand key. It drives the first message's
+mcp-cli line (§6) and mcp-cli's own config search (§15). These variables
+belong to the session-start script only (§13): `TINYHAND_CWD`,
+`TINYHAND_SESSION_DIR`, `TINYHAND_MODE`, `TINYHAND_CLIENT`, `TINYHAND_MODEL`
+(script), `TINYHAND_MCP_SERVERS` and `TINYHAND_ENV_FILE`. None of them
 reaches the commands the model runs.
 
 ## 5. Prompts (`tinyhand/prompts/`)
 
-Every text the model sees lives here and is loaded with `include_str!`;
-the Rust code contains no prompt text.
+Every text the model sees lives in this folder. Each file is loaded with
+`include_str!`. The Rust code contains no prompt text.
 
 | File | Used for |
 | :--- | :------- |
@@ -275,10 +286,11 @@ the Rust code contains no prompt text.
 ## 6. The First User Message (`environment_block`)
 
 A fresh session's first user message is the environment template with
-`{placeholder}` values substituted in a **single pass**: substituted text
-(the task, file contents) is never scanned for placeholders again, so an
-`AGENTS.md` containing `{task}` stays literal, and a `{...}` that names no
-placeholder is kept verbatim. The built-in template (`prompts/environment.md`):
+`{placeholder}` values substituted in. The substitution is a **single pass**.
+Substituted text — the task, file contents — is never scanned for
+placeholders again. So an `AGENTS.md` containing `{task}` stays literal, and
+a `{...}` that names no placeholder is kept verbatim. The built-in template
+is `prompts/environment.md`:
 
 ```
 <context>
@@ -295,6 +307,8 @@ skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md
 {task}
 ```
 
+Each placeholder resolves as follows.
+
 | Placeholder | Value |
 | :---------- | :---- |
 | `{cwd}` | The session's working directory, as displayed |
@@ -307,260 +321,285 @@ skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md
 | `{session_start}` | The session-start scripts' output (§13): the user script's text then a trusted project script's text, each cut at 40,000 characters on a char boundary and given a trailing `\n`; nothing when empty or whitespace-only, and nothing when no script ran. Only considered when the template contains `{session_start}` |
 | `{task}` | The user's task (the CLI prompt argument or REPL line; the ACP prompt's text blocks joined with `\n`) |
 
-`environment_file` replaces the whole template; the same placeholders are
-substituted, so a template without other placeholders gives its text
-verbatim with the task in place of `{task}`.
+`environment_file` replaces the whole template. The same placeholders are
+substituted. So a template without other placeholders gives its text verbatim
+with the task in place of `{task}`.
 
-The system prompt carries nothing else: no cwd, no transcript path, no
-skills or mcp-cli facts — those live here, in the first user message.
+The system prompt carries nothing else. It has no cwd and no transcript path,
+and no skills or mcp-cli facts. Those live here, in the first user message.
 
 ## 7. The Agent Loop (`agent.rs`)
 
-`Agent::run(prompt, frontend)` runs one turn and returns whether it
-completed (or was cancelled mid-way).
+`Agent::run(prompt, frontend)` runs one turn. It returns whether the turn
+completed, or was cancelled mid-way.
 
-**Session start.** The context is loaded from the session's
-`context.jsonl`. When it is empty, the session starts: the session-start
-scripts run (§13 — the CLI runs them here; the ACP frontend ran them at
-`session/new` and hands their stdout in), the session's env file is read
-(§13), the system message is appended, and the first user message (§6) is
-appended. When the context is not empty (a resume), no script runs, but
-the session's env file is read again, and the prompt is appended as a user
-message.
+**Session start.** The context is loaded from the session's `context.jsonl`.
+When it is empty, the session starts. The session-start scripts run (§13).
+The CLI runs them here. The ACP frontend ran them at `session/new` and hands
+their stdout in. The session's env file is read (§13). The system message is
+appended. The first user message (§6) is appended. When the context is not
+empty, this is a resume. No script runs. The session's env file is read
+again. The prompt is appended as a user message.
 
-**The loop**, until the model stops emitting tool calls:
+**The loop** runs until the model stops emitting tool calls.
 
-1. Cancellation is checked (the frontend's flag and the agent's own, shared
-   with ACP `session/cancel` and the bash child).
-2. Automatic compaction runs before every model call (§10); when it
-   replaces the context, the usage baseline is dropped until the next
-   response.
+1. Cancellation is checked. This is the frontend's flag and the agent's own,
+   shared with ACP `session/cancel` and the bash child.
+2. Automatic compaction runs before every model call (§10). When it replaces
+   the context, the usage baseline is dropped until the next response.
 3. The request goes out (§9). A context overflow is recovered from by
-   compacting and retrying once (§10). The prompt size the provider
-   reported becomes the baseline for the next estimate (§10).
-4. An empty reply (no text, no tool calls) is retried after 0.2 s; three
+   compacting and retrying once (§10). The prompt size the provider reported
+   becomes the baseline for the next estimate (§10).
+4. An empty reply — no text, no tool calls — is retried after 0.2 s. Three
    consecutive empty replies fail the turn with
    `the model returned no assistant text or tool calls in 3 consecutive responses; no final answer was received`.
-5. A reply cut off at the output limit (`finish_reason: "length"` /
-   `stop_reason: "max_tokens"`) keeps only its tool calls whose arguments
-   parse and validate; after the turn's tool results, the cut-off note
-   (`[harness] the model response was cut off: {"reason": "length"}`) is
-   appended as a user message and the loop continues. A cut-off reply with
-   no calls left is only the note, and the loop continues.
-6. The assistant message (text, tool calls, `reasoning_content`) is
-   appended to the transcript and the context.
+5. A reply cut off at the output limit keeps only its tool calls whose
+   arguments parse and validate. The cut is marked `finish_reason: "length"`
+   or `stop_reason: "max_tokens"`. After the turn's tool results, the
+   cut-off note is appended as a user message and the loop continues:
+   `[harness] the model response was cut off: {"reason": "length"}`. A
+   cut-off reply with no calls left is only the note, and the loop continues.
+6. The assistant message is appended to the transcript and the context. It
+   carries text, tool calls and `reasoning_content`.
 7. With no tool calls, the turn ends (`end_turn`).
-8. Every tool call is executed (§8) and its result appended — even when
-   the turn is cancelled mid-way, the remaining calls get a `[cancelled]`
+8. Every tool call is executed (§8) and its result appended. This holds even
+   when the turn is cancelled mid-way: the remaining calls get a `[cancelled]`
    result, because the APIs reject assistant messages whose tool calls lack
    results. Images asked for with `view_image` ride in a user message right
-   after the tool results: the `[harness] view_image: <path>` note plus the
-   image part (§8).
+   after the tool results. The user message carries the `[harness]
+   view_image: <path>` note plus the image part (§8).
 
 Every appended message goes to `context.jsonl` as it is made (§11).
 
 ## 8. Tools
 
-The registered tools are `bash` and `view_image`, plus `ask_user` only when
-the ACP client advertises `elicitation.form` (the CLI never registers it).
-Argument validation uses Freehand's texts: arguments must be a JSON object;
-missing or empty required arguments (`command` for `bash`, `path` for
-`view_image`) fail with
+The model acts through tools. Two are always registered: `bash` and
+`view_image`. A third, `ask_user`, is registered only when the ACP client
+adverts `elicitation.form`. The CLI never registers it.
+
+Argument validation uses Freehand's texts. Arguments must be a JSON object.
+Missing or empty required arguments fail the call. The required arguments
+are `command` for `bash` and `path` for `view_image`. The failure is
 `<tool>: missing or invalid argument(s) <names>; nothing was run. Received: <first 500 chars>`.
 An unknown tool name returns `unknown tool <name>`.
 
 ### `bash`
 
-* Run as `<TINYHAND_SHELL|bash> -c <command>` in the session's cwd, stdin
-  from `/dev/null`, in its own process group.
-* Combined stdout+stderr are written to `<session dir>/out/<n>.txt` (the
+`bash` runs a shell command for the model.
+
+* It runs as `<TINYHAND_SHELL|bash> -c <command>` in the session's cwd.
+  stdin comes from `/dev/null`. It runs in its own process group.
+* Combined stdout+stderr are written to `<session dir>/out/<n>.txt`. The
   command is echoed into the file as `$ <command>` and stripped from the
-  result); a file, never a pipe, so a background process the command leaves
-  behind cannot block the read.
-* The process group is killed (`kill -9`) after `timeout_s` — the call's
-  `timeout_s` argument (a number or numeric string, 1..=86400; invalid or
-  out-of-range values fail the call with Freehand's texts and run nothing)
-  or the `bash_timeout_s` default (120). A killed command's result is
-  `[killed after <N>s timeout]`.
+  result. It is a file, never a pipe, so a background process the command
+  leaves behind cannot block the read.
+* The process group is killed (`kill -9`) after `timeout_s`. This is the
+  call's `timeout_s` argument or the `bash_timeout_s` default (120). The
+  argument is a number or numeric string, 1..=86400. Invalid or out-of-range
+  values fail the call with Freehand's texts and run nothing. A killed
+  command's result is `[killed after <N>s timeout]`.
 * The result is the output cut in the middle at 40,000 characters
   (`…[<n> chars truncated; full output: <path>]…`) followed by
-  `[exit <rc>, <secs>s]`; empty output leaves just the tail. Outputs over
+  `[exit <rc>, <secs>s]`. Empty output leaves just the tail. Outputs over
   4 MB are already cut by the reader: first 4 MB, a
   `…[<n> bytes omitted here; full output: <path>]…` note, and the last 2 MB.
 * With `TINYHAND_SANDBOX=1` the command self-re-execs through
-  `tinyhand __exec` (§14); every provider API-key env var is stripped and
-  the session's env-file variables (§13) are added to the child. Without
-  the `sandbox` feature, `TINYHAND_SANDBOX=1` is refused with a result
-  naming the feature, and nothing runs.
+  `tinyhand __exec` (§14). Every provider API-key env var is stripped. The
+  session's env-file variables (§13) are added to the child. Without the
+  `sandbox` feature, `TINYHAND_SANDBOX=1` is refused with a result naming
+  the feature, and nothing runs.
 
 ### `view_image`
 
-Reads an image file (`~` and cwd-relative paths resolve; absolute pass
-through) and returns `Attached: <path> (<w>x<h>). The image follows.` —
-dimensions when the header gives them (PNG, GIF, JPEG) — plus the image
-part that rides in the follow-up user message (§7). The MIME is sniffed
-from the leading bytes (PNG, JPEG, GIF, WebP; the extension is not
-evidence); files over 4,000,000 bytes and non-images fail with Freehand's
-texts and show nothing. On the openai wire the part becomes an `image_url`
-data URL; on the anthropic wire an `image` block with a base64 source.
+`view_image` attaches an image to the conversation. It reads an image file
+and returns `Attached: <path> (<w>x<h>). The image follows.` — dimensions
+when the header gives them (PNG, GIF, JPEG). The image part rides in the
+follow-up user message (§7). `~` and cwd-relative paths resolve; absolute
+paths pass through. The MIME is sniffed from the leading bytes (PNG, JPEG,
+GIF, WebP); the extension is not evidence. Files over 4,000,000 bytes and
+non-images fail with Freehand's texts and show nothing. On the openai wire
+the part becomes an `image_url` data URL. On the anthropic wire it becomes
+an `image` block with a base64 source.
 
 ### `ask_user`
 
-Forwards the question to the frontend. Under ACP with form elicitation
-this is an `elicitation/create` request (§12); without it the result is
-`[user did not respond; ask_user is unavailable]`.
+`ask_user` forwards a question to the frontend. Under ACP with form
+elicitation this is an `elicitation/create` request (§12). Without it the
+result is `[user did not respond; ask_user is unavailable]`.
 
 ## 9. Provider Requests
 
-Requests are non-streamed POSTs with a global timeout
-(`request_timeout_s`, default 1800). Auth: openai sends
-`authorization: Bearer <key>`, anthropic `x-api-key` plus
-`anthropic-version: 2023-06-01`; only when the provider names an
-`api_key_env` and it resolves.
+tinyhand talks to the model with plain HTTP. Requests are non-streamed
+POSTs. A global timeout applies (`request_timeout_s`, default 1800). Auth
+depends on the wire. openai sends `authorization: Bearer <key>`. anthropic
+sends `x-api-key` plus `anthropic-version: 2023-06-01`. A key is sent only
+when the provider names an `api_key_env` and it resolves.
 
 ### Openai wire (`/v1/chat/completions` shape)
 
-Body: `model`, `messages`, `stream: false`, plus `tools` when any are
-registered, `reasoning_effort` when configured, `max_tokens` when
-configured. Messages map one-to-one: system → `{role, content}`; user →
-`{role, content}` (parts become `text` / `image_url` data-URL blocks);
-assistant → `{role, content, tool_calls?}` with null content replaced by
-`""` and `reasoning_content` sent back when enabled; tool →
-`{role, tool_call_id, content}`. Responses are read from
-`choices[0].message` (`content`, `reasoning_content`, `tool_calls`);
-`finish_reason: "length"` marks a cut-off reply; `usage.prompt_tokens` is
-the reported prompt size (§10).
+The body carries `model`, `messages` and `stream: false`. It also carries
+`tools` when any are registered, `reasoning_effort` when configured, and
+`max_tokens` when configured. Messages map one-to-one:
+
+* system → `{role, content}`
+* user → `{role, content}`; parts become `text` / `image_url` data-URL blocks
+* assistant → `{role, content, tool_calls?}`; null content is replaced by `""`; `reasoning_content` is sent back when enabled
+* tool → `{role, tool_call_id, content}`
+
+Responses are read from `choices[0].message`: `content`, `reasoning_content`
+and `tool_calls`. `finish_reason: "length"` marks a cut-off reply.
+`usage.prompt_tokens` is the reported prompt size (§10).
 
 ### Anthropic wire (`/v1/messages` shape)
 
-Body: `model`, `max_tokens` (configured, else 16384), `messages`, plus
-`system` (all system messages lifted out and joined with `\n`) and `tools`
-(rewritten as `{name, description, input_schema}`). Tool results become
-`tool_result` blocks, merged into the preceding user message when there is
-one; assistant messages become content blocks (`text`, `image`, `tool_use`
-with its parsed input). Responses are read from `content` blocks (text
-blocks accumulate; `tool_use` becomes a call); `stop_reason: "max_tokens"`
-marks a cut-off reply; the reported prompt size is `usage.input_tokens` +
+The body carries `model`, `max_tokens` and `messages`. `max_tokens` is the
+configured value, else 16384. It also carries `system` — all system messages
+lifted out and joined with `\n` — and `tools`, rewritten as
+`{name, description, input_schema}`. Tool results become `tool_result`
+blocks, merged into the preceding user message when there is one. Assistant
+messages become content blocks: `text`, `image`, `tool_use` with its parsed
+input. Responses are read from `content` blocks; text blocks accumulate and
+`tool_use` becomes a call. `stop_reason: "max_tokens"` marks a cut-off
+reply. The reported prompt size is `usage.input_tokens` +
 `cache_creation_input_tokens` + `cache_read_input_tokens` (§10).
 
 ### `reasoning_content`
 
 Assistant messages keep the model's `reasoning_content` in the transcript.
-It is sent back on later requests when `send_reasoning` says so, or
-automatically for the model ids listed in §4 (qwen[3-9]/qwq,
+It is sent back on later requests when `send_reasoning` says so. It is also
+sent back automatically for the model ids listed in §4: qwen[3-9]/qwq,
 deepseek-reasoner/v3.2+/flash/r\d+/v4+, kimi-k2+, glm-4.5+/glm-5+,
-minimax-m2+).
+minimax-m2+.
 
 ### Retries and failures
 
 * Connection errors, HTTP 429 and 5xx are retried up to 4 times
-  (`REQUEST_MAX_RETRIES`), waiting the server's `Retry-After` when given,
-  else backing off: connection problems from 5 s doubling to a 60 s cap,
-  everything else from 0.2 s doubling with a 0.9–1.1 jitter.
+  (`REQUEST_MAX_RETRIES`). tinyhand waits the server's `Retry-After` when it
+  is given. Otherwise it backs off. Connection problems start from 5 s and
+  double to a 60 s cap. Everything else starts from 0.2 s and doubles with a
+  0.9–1.1 jitter.
 * Every other non-2xx status fails immediately with
-  `provider returned HTTP <status>: <body>` — including a context overflow
-  (HTTP 400 whose error has code `context_length_exceeded`, or whose
-  message says the request exceeds the context window or is too long for
-  it), which the agent loop recovers from by compacting and retrying once
-  (§10).
+  `provider returned HTTP <status>: <body>`. This includes a context overflow
+  (HTTP 400 whose error has code `context_length_exceeded`, or whose message
+  says the request exceeds the context window or is too long for it). The
+  agent loop recovers from it by compacting and retrying once (§10).
 * A summary request that fails — including one that overflows — is not
-  retried; the compaction gives up (§10).
+  retried. The compaction gives up (§10).
 
 ## 10. Compaction
 
-Automatic compaction (Freehand's, ported; texts in `prompts/compaction/`,
-attribution in `THIRD_PARTY_NOTICES.md`) runs before every model call when
+Context windows fill up. Compaction keeps a conversation running by
+replacing older messages with a summary. It is Freehand's, ported; its texts
+live in `prompts/compaction/`, and attribution is in
+`THIRD_PARTY_NOTICES.md`. It runs before every model call when
 `compaction.enabled` (default true).
 
 ### Measuring the context
 
 The trigger needs the token size of the next request. With the default
 `compaction.estimate: "usage"`, the size the provider reports for a request
-is kept with the number of context messages it covered (openai:
-`usage.prompt_tokens`; anthropic: `usage.input_tokens` +
-`cache_creation_input_tokens` + `cache_read_input_tokens`), and the next
-request is estimated as that size plus the character estimate of only the
-messages added since. The full character estimate decides when no usage is
-known: the first request, a provider that reports none, and right after a
+is kept with the number of context messages it covered. For openai that is
+`usage.prompt_tokens`. For anthropic it is `usage.input_tokens` +
+`cache_creation_input_tokens` + `cache_read_input_tokens`. The next request
+is estimated as that size plus the character estimate of only the messages
+added since. The full character estimate decides when no usage is known:
+the first request, a provider that reports none, and right after a
 compaction, until the next response. `compaction.estimate: "chars"` keeps
-Freehand's pure character estimate for the trigger (so a benchmark can
-match Freehand exactly); overflow recovery applies with both.
+Freehand's pure character estimate for the trigger, so a benchmark can match
+Freehand exactly. Overflow recovery applies with both.
 
-The character estimate is `(chars + 3) / 4` over the request's JSON:
-string lengths summed, ids and signatures excluded, images counted as
-4800. The full estimate of a request is system prompt + tool schemas +
-every message.
+The character estimate is `(chars + 3) / 4` over the request's JSON. String
+lengths are summed. Ids and signatures are excluded. Images are counted as
+4800. The full estimate of a request is system prompt + tool schemas + every
+message.
 
 ### The threshold
 
-The limit is `context_window - reserve_tokens` (default reserve 16384),
-capped by `compaction.threshold_tokens` when set; with neither a window nor
-a threshold, nothing is ever compacted. Compaction runs when the measured
-size passes the limit.
+Compaction runs when the measured size passes the limit. The limit is
+`context_window - reserve_tokens` (default reserve 16384). It is capped by
+`compaction.threshold_tokens` when that is set. With neither a window nor a
+threshold, nothing is ever compacted.
 
 ### The compaction
 
-1. A cut point is chosen (Freehand's `prepare`): a leading stored summary
-   is skipped (its text becomes the previous summary), the newest
-   `keep_recent_tokens` (default 20000) stay verbatim, and the cut lands on
-   a user/assistant boundary that never splits a tool call from its result.
+1. A cut point is chosen (Freehand's `prepare`). A leading stored summary is
+   skipped; its text becomes the previous summary. The newest
+   `keep_recent_tokens` (default 20000) stay verbatim. The cut lands on a
+   user/assistant boundary that never splits a tool call from its result.
    When the cut falls mid-turn, the early part of the turn is summarized
    separately under a `## Current Task (Early Messages)` heading. No valid
    cut point means no compaction.
-2. Each summarized part is sent as a request with the compaction system
-   prompt, the conversation serialized (reasoning dropped, tool results cut
-   to 2,000 characters), the previous summary when there is one, and the
-   format prompt — no tools, and an output cap of
-   `min(max_output_tokens or 16384, window - used - 1024)`, at least 256;
-   with no room at all, no compaction. A failed summary request (including
-   an overflow — not retried) means no compaction.
+2. Each summarized part is sent as a request. It carries the compaction
+   system prompt, the conversation serialized (reasoning dropped, tool
+   results cut to 2,000 characters), the previous summary when there is one,
+   and the format prompt. No tools are sent. The output cap is
+   `min(max_output_tokens or 16384, window - used - 1024)`, at least 256.
+   With no room at all, no compaction. A failed summary request — including
+   an overflow, which is not retried — means no compaction.
 3. The replacement is the system message, the summary wrapped in the
    prefix/suffix markers, and the kept messages. It is used only when it is
    smaller than what it replaces.
 4. The original messages are archived to `<session dir>/compaction-NNNN.json`
    and the transcript is rewritten (§11).
 
-**The context block.** The first user message opens with a `<context>` block when there is one: the environment, the instructions, and the session-start text. `compaction.keep_context` (default true) carries that block through a compaction instead of letting the summary absorb it. The block is the message's text from its start through the first `</context>`; it is lifted out before the conversation is serialized, so the summary request never sees it (the task after the block is still summarized), and the replacement's first message is the block, a blank line, and the summary wrapped in the prefix/suffix markers — no other text added. A later compaction finds the block at the start of that message, keeps it the same way, and still recognises the summary after it. A first message that does not open with `<context>` — a benchmark rig's `environment_file`, for instance — has no block and is compacted exactly as before. `compaction.keep_context: false` folds the block into the summary like any other text, the behaviour from before the setting.
+**The context block.** The first user message opens with a `<context>` block
+when there is one. The block holds the environment, the instructions and the
+session-start text. `compaction.keep_context` (default true) carries that
+block through a compaction instead of letting the summary absorb it. The
+block is the message's text from its start through the first `</context>`.
+It is lifted out before the conversation is serialized, so the summary
+request never sees it; the task after the block is still summarized. The
+replacement's first message is the block, a blank line, and the summary
+wrapped in the prefix/suffix markers — no other text added. A later
+compaction finds the block at the start of that message, keeps it the same
+way, and still recognises the summary after it. A first message that does not
+open with `<context>` — a benchmark rig's `environment_file`, for instance —
+has no block and is compacted exactly as before. `compaction.keep_context:
+false` folds the block into the summary like any other text, the behaviour
+from before the setting.
 
 ### Overflow recovery
 
-A model request that fails with a context overflow (§9) is recovered from:
-the harness compacts regardless of the threshold and retries the request
+A model request can fail with a context overflow (§9). The harness recovers
+from it. It compacts regardless of the threshold and retries the request
 once. If compaction cannot produce a smaller context, or the retry overflows
 again, the run fails with the provider's original error. Recovery respects
-`compaction.enabled: false` (the error stands, as it always did).
+`compaction.enabled: false`; the error stands, as it always did.
 
 ## 11. Session Files & Folders
 
+Each session is a transcript file plus a folder of supporting files.
+
 * **Transcript:** one append-only JSONL file per session. Default path:
-  `<cwd>/.tinyhand/sessions/session-<nanos hex>-<rand 8 hex>.jsonl`;
-  `--session` (CLI) or `session/new` (ACP) target or create one. Each line
-  is a message: `role` (`system`/`user`/`assistant`/`tool`), `content` (a
-  string, or a parts array of text and base64 image parts), `tool_calls`
-  (`{id, type, function: {name, arguments}}`), `tool_call_id`, and
-  `reasoning_content`; absent fields are omitted. Malformed and empty lines
-  are skipped on load.
-* **Session folder:** `<session stem>/` next to the transcript holds
+  `<cwd>/.tinyhand/sessions/session-<nanos hex>-<rand 8 hex>.jsonl`.
+  `--session` (CLI) or `session/new` (ACP) target or create one. Each line is
+  a message. A message has `role` (`system`/`user`/`assistant`/`tool`),
+  `content` (a string, or a parts array of text and base64 image parts),
+  `tool_calls` (`{id, type, function: {name, arguments}}`), `tool_call_id`,
+  and `reasoning_content`. Absent fields are omitted. Malformed and empty
+  lines are skipped on load.
+* **Session folder:** `<session stem>/` sits next to the transcript. It holds
   `out/<n>.txt` (the full bash outputs, numbered per bash call),
   `compaction-NNNN.json` archives, `session.env` (§13), and copies of the
   session-start scripts that ran (`session-start-user.sh` /
   `session-start-project.sh`, mode 0700, §13).
-* **Rewrites:** compaction rewrites the whole transcript in place (§10);
-  everything else only appends.
-* **Resume:** the CLI resumes with `--session <path>`; ACP with
+* **Rewrites:** compaction rewrites the whole transcript in place (§10).
+  Everything else only appends.
+* **Resume:** the CLI resumes with `--session <path>`. ACP uses
   `session/list` + `session/load` (§12). A CLI resume re-reads `session.env`
-  but does not re-run the scripts; ACP `session/load` re-runs them (§12).
+  but does not re-run the scripts. ACP `session/load` re-runs them (§12).
 
 ## 12. ACP Frontend (`acp.rs`)
 
-`tinyhand --acp` implements **Agent Client Protocol v1** over
-line-delimited JSON-RPC 2.0 on stdin/stdout. The config is loaded with
-`unwrap_or_default` (a missing config does not stop the frontend).
+`tinyhand --acp` lets an editor or client drive tinyhand over a protocol.
+It implements **Agent Client Protocol v1** over line-delimited JSON-RPC 2.0
+on stdin/stdout. The config is loaded with `unwrap_or_default`; a missing
+config does not stop the frontend.
 
-**Threading:** the reader thread parses stdin and dispatches; each
+**Threading:** the reader thread parses stdin and dispatches. Each
 `session/prompt` runs the agent loop on its own thread, with a third thread
-waiting for its outcome, so the reader keeps routing elicitation responses
-and cancels while a prompt runs. stdout is mutex-guarded.
+waiting for its outcome. This lets the reader keep routing elicitation
+responses and cancels while a prompt runs. stdout is mutex-guarded.
 
 ### Methods
 
@@ -575,8 +614,8 @@ and cancels while a prompt runs. stdout is mutex-guarded.
 | `session/set_model` | Switches the session's model alias (`{sessionId, modelId}`); unknown session or model → `-32602`; responds `{}` |
 | `session/set_config_option` | The ACP v1 option change (`{sessionId, configId, value}`); only `configId: "model"` is known (anything else → `-32602`); shares the model-switch code path and responds with the full `configOptions` list |
 
-Any other method → `-32601` (`method not found`); malformed JSON lines are
-skipped; a message without a method but with an id is routed to a pending
+Any other method → `-32601` (`method not found`). Malformed JSON lines are
+skipped. A message without a method but with an id is routed to a pending
 agent-initiated request.
 
 ### Notifications
@@ -594,58 +633,64 @@ agent-initiated request.
   response) becomes `[elicitation cancelled; no answer provided]`.
 
 The `model` config option is a `select` over the configured aliases
-(`value` = alias, `name` = `alias (id)`), returned by `session/new` and
-`session/load` and by `session/set_config_option`.
+(`value` = alias, `name` = `alias (id)`). It is returned by `session/new`,
+by `session/load` and by `session/set_config_option`.
 
-Verified end-to-end with T3 Code 0.1.13; Zed is untested.
+Verified end-to-end with T3 Code 0.1.13. Zed is untested.
 
 ## 13. The Session-Start Script
 
-A session start can run two scripts, in order: the **user's** own script,
-then the folder's **project** script when that folder is trusted. They run
-when a session starts — a new CLI session, every ACP `session/new`, and every
-ACP `session/load` — not on a CLI resume. Without a script, a session start
-does exactly what it always did.
+A session start can run two scripts and hand their output and variables to
+the session. They run in order: the **user's** own script, then the folder's
+**project** script when that folder is trusted. They run when a session
+starts — a new CLI session, every ACP `session/new`, and every ACP
+`session/load`. They do not run on a CLI resume. Without a script, a session
+start does exactly what it always did.
 
-**The user's script** is the `session_start` config key (a path relative to
-the config file), else `~/.config/tinyhand/session.sh` when it exists as a
-file. The project config's `session_start` is not the user's script — it
-names the project script below.
+**The user's script.** The user's script is the `session_start` config key,
+a path relative to the config file. Failing that, it is
+`~/.config/tinyhand/session.sh` when that exists as a file. The project
+config's `session_start` is not the user's script. It names the project
+script below.
 
-**The project script** belongs to the session's **project folder**: the git
-root of the cwd, or the cwd itself outside a repository (canonical path). It
-is `.tinyhand/session.sh` in that folder, else the file named by
-`session_start` in the folder's `.tinyhand/config.json` (resolved against
-that config's directory). A repository must never run code by being opened,
-so a project script runs **only when its folder is trusted**.
+**The project script.** The project script belongs to the session's
+**project folder**. The project folder is the git root of the cwd, or the cwd
+itself outside a repository (canonical path). The script is
+`.tinyhand/session.sh` in that folder. Failing that, it is the file named by
+`session_start` in the folder's `.tinyhand/config.json`, resolved against
+that config's directory. A repository must never run code by being opened, so
+a project script runs **only when its folder is trusted**.
 
-**Folder trust** is stored only in the user config's `trusted_folders`: a map
-of the canonical folder path to the SHA-256 (hex) of the project script that
-was trusted. The key is honoured nowhere else — in the project config it is
-an error naming the key and the file (§4). The project script runs only when
-its folder is listed **and** the script's current hash matches; otherwise it
-is skipped with one line on stderr naming the script, why (the folder is not
-trusted, or the script changed since it was trusted), and how to allow it
-(`tinyhand --trust <folder>`), and the session starts normally. A folder is
-trusted by `tinyhand --trust [path]` (the cwd's folder when no path), which
-writes the entry to the user config — creating the file when missing, keeping
-every other key — and prints the folder, script and hash; `tinyhand --untrust
-[path]` removes the entry. When stdin is a terminal (single-shot or REPL) and
-an untrusted or changed project script is found, tinyhand asks once on stderr
-before the session starts — the script path and hash, then `Run this folder's
-session script? [y/N]`; `y`/`yes` saves the trust and runs it, anything else
-skips it. With no terminal it never asks, and under ACP it never asks.
+**Folder trust.** Trust is stored only in the user config's `trusted_folders`.
+It is a map of the canonical folder path to the SHA-256 (hex) of the project
+script that was trusted. The key is honoured nowhere else; in the project
+config it is an error naming the key and the file (§4). The project script
+runs only when its folder is listed **and** the script's current hash matches.
+Otherwise it is skipped and the session starts normally. One line goes to
+stderr. It names the script, why — the folder is not trusted, or the script
+changed since it was trusted — and how to allow it (`tinyhand --trust
+<folder>`).
 
-**How they run:** each script is read once into memory. The project script's
+You trust a folder with `tinyhand --trust [path]`, the cwd's folder when no
+path is given. It writes the entry to the user config, creating the file when
+missing and keeping every other key. It prints the folder, script and hash.
+`tinyhand --untrust [path]` removes the entry. When stdin is a terminal
+(single-shot or REPL) and an untrusted or changed project script is found,
+tinyhand asks once on stderr before the session starts. It shows the script
+path and hash, then `Run this folder's session script? [y/N]`. `y`/`yes`
+saves the trust and runs it. Anything else skips it. With no terminal it never
+asks. Under ACP it never asks.
+
+**How they run.** Each script is read once into memory. The project script's
 bytes are hashed for the trust check. Both scripts are written as copies into
-the session folder (`session-start-user.sh` / `session-start-project.sh`, mode
-0700), and it is those copies that run — `bash <copy>` by argv — no value ever
-enters a command string — so the bytes that run are exactly the bytes that were
-checked, and a later swap of the script file cannot change them. The copies run
-in the session's cwd, stdin from `/dev/null`, outside the sandbox, in their own
-process group, with the `session_start_timeout_s` timeout (default 10 seconds)
-that kills the whole tree. Their stdout and stderr go to files, never pipes.
-tinyhand's environment plus:
+the session folder (`session-start-user.sh` / `session-start-project.sh`,
+mode 0700). It is those copies that run — `bash <copy>` by argv — and no
+value ever enters a command string. So the bytes that run are exactly the
+bytes that were checked, and a later swap of the script file cannot change
+them. The copies run in the session's cwd, stdin from `/dev/null`, outside the
+sandbox, in their own process group. The `session_start_timeout_s` timeout
+(default 10 seconds) kills the whole tree. Their stdout and stderr go to
+files, never pipes. They get tinyhand's environment plus:
 
 | Variable | Value |
 | :--------------------- | :---------------------------------------------------------------------------------- |
@@ -657,83 +702,87 @@ tinyhand's environment plus:
 | `TINYHAND_MCP_SERVERS` | `session/new`'s (or `session/load`'s) `mcpServers` array, as compact JSON exactly as received (`[]` in the CLI or when absent) |
 | `TINYHAND_ENV_FILE` | `<session dir>/session.env`, created empty before the first script runs |
 
-**Two outputs:**
+**Two outputs.**
 
 * **Text:** each script's stdout is cut at 40,000 characters (on a char
-  boundary) with `\n…[truncated at 40,000 characters]` appended when longer,
-  then `\n` is added when it does not end in one; empty or whitespace-only
-  output gives nothing. The user script's text followed by the project
-  script's text becomes the `{session_start}` text (§6). Each script's
-  stderr goes to tinyhand's stderr.
+  boundary). When longer, `\n…[truncated at 40,000 characters]` is appended.
+  Then `\n` is added when the output does not end in one. Empty or
+  whitespace-only output gives nothing. The user script's text followed by
+  the project script's text becomes the `{session_start}` text (§6). Each
+  script's stderr goes to tinyhand's stderr.
 * **Variables:** the project script appends to the same `session.env` the
-  user script wrote. After both exit, `<session dir>/session.env` is read:
-  each non-empty line must be `NAME=value`, NAME matching
-  `[A-Za-z_][A-Za-z0-9_]*`, the value the rest of the line taken literally
-  (no quotes, no expansion); any other line fails the session start, naming
+  user script wrote. After both exit, `<session dir>/session.env` is read.
+  Each non-empty line must be `NAME=value`, NAME matching
+  `[A-Za-z_][A-Za-z0-9_]*`. The value is the rest of the line taken literally
+  (no quotes, no expansion). Any other line fails the session start, naming
   the line number. The variables are added to the environment of every
-  command the model runs in that session (bash tool, sandboxed children),
-  and the first message's `{mcp}` check sees them — a script that sets
+  command the model runs in that session (bash tool, sandboxed children). The
+  first message's `{mcp}` check sees them too — a script that sets
   `MCP_CONFIG_PATH` turns the line on. On a CLI resume the env file is read
   again, so a resumed session keeps them; the scripts are not re-run. ACP
   `session/load` re-runs the scripts — re-reading them, re-checking the trust
   and re-copying them — with the request's `cwd` and `mcpServers`, rewriting
-  `session.env` from scratch, and discards their text (the first message is
-  already in the history). No names are refused.
+  `session.env` from scratch. It discards their text, because the first
+  message is already in the history. No names are refused.
 
 A non-zero exit, the timeout, or a script that cannot be started fails the
-session start with an error naming the script and including the end (last
-2,000 characters) of its stderr; in ACP, `session/new` and `session/load`
-return that error.
+session start. The error names the script and includes the end (last 2,000
+characters) of its stderr. In ACP, `session/new` and `session/load` return
+that error.
 
-**Risk:** the scripts run unsandboxed with the user's rights; the project
+**Risk.** The scripts run unsandboxed with the user's rights. The project
 script is code from the repository, so trusting a folder trusts that script
 file — not the other files it reads from the repository. Variables they set
 apply to every command the model runs, and some change what runs (`BASH_ENV`,
-`LD_PRELOAD`, `PATH` and the like); what they print is read by the model, so
-text from the client can carry instructions; `TINYHAND_MCP_SERVERS` may hold
+`LD_PRELOAD`, `PATH` and the like). What they print is read by the model, so
+text from the client can carry instructions. `TINYHAND_MCP_SERVERS` may hold
 tokens. Run tinyhand privately, in an environment you control.
 
-## 14. Sandbox (`sandbox.rs`, `--features sandbox`)
+## 14. Sandbox
 
-Built on the `nono` crate (0.83.0): kernel-enforced Landlock LSM on Linux,
-Seatbelt on macOS. The parent `tinyhand` process stays unsandboxed (it
-needs API credentials and LLM network access).
+Optional: build with `--features sandbox`, then set `TINYHAND_SANDBOX=1`.
+It uses the nono crate (0.83.0): Landlock on Linux, Seatbelt on macOS.
 
-With `TINYHAND_SANDBOX=1`, a bash call self-re-execs
-`current_exe __exec --cwd <dir> -- <command>`, stripping every provider
-`api_key_env` name from the child environment and adding the session's
-env-file variables after the stripping (no name is refused). `__exec`
-builds the capability set — read/write on the session cwd and `/tmp` (when
-they exist), read/write on the device files `/dev/null`, `/dev/zero`,
-`/dev/full` and `/dev/tty` (each only when it exists; the rest of `/dev`
-stays read-only), read/write on the git work-tree root when the cwd is
-inside a repository (plus its git directory and common directory when
-`.git` there is a file), read-only on the OS runtime paths (`/usr`,
-`/bin`, `/sbin`, `/lib`, `/lib64`, `/etc`, `/dev` on Linux; `/usr`,
-`/bin`, `/sbin`, `/lib`, `/etc`, `/dev`, `/System`, `/Library` on macOS),
-everything else denied (including `$HOME` dotfiles) — blocks network when
-`TINYHAND_NET=0`, applies it irreversibly, and replaces itself with
-`<TINYHAND_SHELL|bash> -c <command>`. A policy that cannot be built or
-applied exits 126; a failed exec exits 127.
+Only the model's commands are sandboxed. tinyhand itself is not: it needs
+the API keys and the network to reach the model.
 
-The git grant lets git work from a subfolder of the work tree: the whole
-work-tree root is read/write, and a linked worktree or submodule (`.git` a
-file) additionally gets its git directory and common directory. Because
-`~/.gitconfig` is not readable inside the sandbox, a git identity can be
-given to sandboxed commands through the session-start script's `session.env`
-— `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
-`GIT_COMMITTER_EMAIL` — which git reads in place of the config file; the
-home folder stays denied, so credentials and keys remain out of reach.
+| A sandboxed command | Linux | macOS |
+|---|---|---|
+| reads and writes | the session's working folder, `/tmp` | same |
+| reads and writes | the device files `/dev/null` `/dev/zero` `/dev/full` `/dev/tty`, each only when it exists | same |
+| reads and writes | the git work tree root, when the working folder is inside a repository | same |
+| only reads | `/usr` `/bin` `/sbin` `/lib` `/lib64` `/etc` `/dev` | `/usr` `/bin` `/sbin` `/lib` `/etc` `/dev` `/System` `/Library` |
+| can't touch | everything else, including your home folder | same |
+| network | allowed; blocked with `TINYHAND_NET=0` | same |
 
-Without the `sandbox` feature, `__exec` just execs the shell, and a bash
-call with `TINYHAND_SANDBOX=1` is refused with a result naming the feature
-(nothing runs unsandboxed by accident).
+The rest of `/dev` stays read-only. Granting the git work tree lets git work
+from a subfolder. When a work tree's `.git` is a file — a linked worktree or
+a submodule — the git directory it names is granted too, and that directory's
+`commondir`.
+
+Every provider's API key variable is removed from the command's environment.
+The session's `session.env` variables are added after that. Because the home
+folder is denied, git cannot read `~/.gitconfig`. Give a git identity through
+`session.env` instead: `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
+`GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL`.
+
+**How it works:** for each command, tinyhand starts a copy of itself
+(`tinyhand __exec --cwd <dir> -- <command>`). The copy applies the rules,
+which can't be undone, then replaces itself with `bash -c <command>` (or
+`$TINYHAND_SHELL`).
+
+**Failures:** exit 126 if the rules can't be built or applied; 127 if the
+shell can't start. If `TINYHAND_SANDBOX=1` is set but tinyhand was built
+without the feature, the command is refused with a message naming the
+feature. It never runs unsandboxed by accident.
 
 ## 15. Companion Binary (`mcp-cli`)
 
-A standalone Rust CLI on `rmcp` (pinned 3.12.1, client-only features) and
-`tokio`: LLM-ergonomic MCP discovery and invocation, the zero-upfront-token-tax
-counterpart to the tool schema.
+`mcp-cli` is a standalone Rust CLI for MCP. It finds MCP servers and calls
+their tools from the shell. It is the zero-upfront-token-tax counterpart to
+the tool schema: the model discovers servers on demand instead of paying for
+them up front. It is built on `rmcp` (pinned 3.12.1, client-only features)
+and `tokio`.
 
 ```
 mcp-cli                              # list configured servers and tool names
@@ -744,28 +793,29 @@ mcp-cli __daemon <server>            # internal: lazy stdio daemon
 ```
 
 * **Config search:** `$MCP_CONFIG_PATH` (set and non-empty), then
-  `./mcp_servers.json`, then `~/.config/mcp/mcp_servers.json` — the same
-  search the first message's mcp-cli line follows (§6). The file maps
-  server names to definitions (`mcpServers`, aliased `mcp_servers` /
-  `servers`): stdio servers with `command`/`args`/`env`, Streamable HTTP
-  servers with `url`/`headers`.
+  `./mcp_servers.json`, then `~/.config/mcp/mcp_servers.json`. This is the
+  same search the first message's mcp-cli line follows (§6). The file maps
+  server names to definitions. The key is `mcpServers`, aliased `mcp_servers`
+  / `servers`. stdio servers use `command`/`args`/`env`. Streamable HTTP
+  servers use `url`/`headers`.
 * **Targets:** `<server> <tool>` and `<server>/<tool>` both work.
-* **`call`** unwraps `content[].text` and prints raw output to stdout for
-  clean shell piping; a tool error exits 1, usage errors exit 2.
+* **`call`** unwraps `content[].text` and prints raw output to stdout, for
+  clean shell piping. A tool error exits 1. Usage errors exit 2.
 * **Unknown subcommands self-correct:** `run`/`exec`/`invoke` → `call`,
   `list`/`ls` → no subcommand, `search`/`find` → `grep`.
-* **Lazy daemon:** stdio servers (and Streamable HTTP servers) are served
-  through a detached per-server background process listening on
+* **Lazy daemon:** stdio servers — and Streamable HTTP servers — are served
+  through a detached per-server background process. It listens on
   `/tmp/mcp-cli-<hash>.sock` (mode 0600), amortizing server startup across
   chained bash calls. The hash covers the user id, the server name and the
-  server's full definition, so same-named servers in different projects —
-  or an edited config — get separate daemons. The daemon exits after 60 s
-  without requests; startup waits up to 20 s; requests time out after 120 s.
+  server's full definition. So same-named servers in different projects — or
+  an edited config — get separate daemons. The daemon exits after 60 s
+  without requests. Startup waits up to 20 s. Requests time out after 120 s.
 
 ## 16. Agent Skills (`SKILL.md`)
 
-Zero code required in `tinyhand`. Skills follow the standard filesystem
-layout shared with Zed and T3 Code:
+Skills are instructions and helpers the model can discover and run. tinyhand
+needs zero code for them. Skills follow the standard filesystem layout shared
+with Zed and T3 Code:
 
 ```
 .agents/skills/<skill-name>/
@@ -774,69 +824,8 @@ layout shared with Zed and T3 Code:
 └── references/       # supporting docs
 ```
 
-The environment block names the two search paths
-(`.agents/skills/*/SKILL.md` and `~/.agents/skills/*/SKILL.md`); the model
-discovers and reads skills natively via `bash` and executes bundled scripts
+The environment block names the two search paths:
+`.agents/skills/*/SKILL.md` and `~/.agents/skills/*/SKILL.md`. The model
+discovers and reads skills natively via `bash`. It executes bundled scripts
 directly. The repo ships one skill of its own:
 `.agents/skills/mcp-cli/SKILL.md`, documenting the mcp-cli surface.
-
-## 17. Gaps in the Original Specification
-
-The original design brief (the SPEC.md this file replaces) promised
-several things the code does not do. The code is described above; each gap:
-
-1. **Single-tool architecture (§1 of the brief).** The brief allowed `bash`
-   only, plus `ask_user` under ACP elicitation. The code registers
-   `view_image` too, always (the measured Freehand setup had it).
-2. **Self-managed compaction (§3.3).** The brief said tinyhand implements
-   no automatic summarization and the model manages its own transcript via
-   `bash`. The code runs automatic compaction instead (Freehand's, ported),
-   on by default (§10).
-3. **The transcript path in the system prompt (§3.3).** The brief put the
-   active `context.jsonl` path in the system prompt. The code puts it in
-   the first user message's environment block (`{transcript}`); the system
-   prompt carries no paths.
-4. **A `TurnOutput` enum (§3.4).** The brief described normalizing responses
-   into `TextChunk`/`ToolCall`/`Done`. No such enum exists; responses parse
-   into a `ParsedTurn` struct (text, reasoning, calls, cut-off flag,
-   reported prompt size).
-5. **Streaming text chunks (§3.4).** The brief streamed text chunks to the
-   frontend. Requests are non-streamed; the whole reply arrives at once and
-   is emitted as one text event.
-6. **The system prompt contract (§3.5).** The brief's prompt (<300 tokens)
-   told the model its cwd and transcript path, that `bash` is its sole tool,
-   where skills live, and that mcp-cli is available. The code's system
-   prompt is the measured Freehand text (~130 tokens): role, tools line
-   (`bash`, `view_image`, plus `ask_user` under ACP form elicitation), and
-   how the task ends. The cwd/transcript/skills/mcp facts live in the first
-   user message (§6).
-7. **`initialize` advertising configOptions (§4.2).** The brief had
-   `initialize` advertise the model selector. The code returns
-   `agentCapabilities`/`agentInfo` from `initialize`; the `model`
-   configOption comes back from `session/new` and `session/load`.
-8. **`session/new` ignoring `mcpServers` (§4.2).** The code does not
-   register them as MCP servers, but passes them verbatim to the
-   session-start script as `TINYHAND_MCP_SERVERS` (§13).
-9. **A missing method (§4.2).** The brief's table has no
-   `session/set_config_option` — the ACP v1 way clients switch models. The
-   code implements it (§12).
-10. **Two threads (§4.1).** The brief described a reader thread and an
-    agent thread. A prompt actually runs on its own thread plus a third
-    waiter thread, so the reader keeps routing elicitation responses and
-    cancels while a prompt runs (§12).
-11. **The read-only path list (§5).** The brief's list omits `/sbin`,
-    which the code grants read-only on both platforms (§14).
-12. **The daemon is stdio-only (§6.1).** The code serves Streamable HTTP
-    servers through the daemon too, and the socket name hashes the user id,
-    server name and full server definition (§15). The brief also lists the
-    config search in a different order; the code checks `$MCP_CONFIG_PATH`
-    first.
-13. **A static binary (§2).** The brief called the ~2–3 MB release binary
-    static. The default gnu build is ~2.7 MB and dynamically linked; a
-    fully static binary is built in an Alpine container (§2).
-14. **`TINYHAND_SHELL` as a wrapper command (§3.2).** The brief described
-    it as an override for the shell *command* (e.g. an external `nono` or
-    `bwrap` wrapper). The code uses it as the shell *binary*:
-    `<TINYHAND_SHELL> -c <command>` (§3, §14).
-15. **The milestones (§8).** The brief's M1–M5 build plan is history, not
-    behavior; it is dropped from this rewrite.
