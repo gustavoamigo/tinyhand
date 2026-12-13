@@ -11,7 +11,3 @@ To try it without touching your T3 data, start a separate instance:
 ```bash
 t3 serve --base-dir <empty dir> --port 8797
 ```
-
-With the [overlay](../overlay/) recipe, point `commandPath` at
-`tinyhand-overlay` and set `commandArgs` to `["<name>", "--acp"]`. All threads
-of one tinyhand process then share one layer. This combination is untested.

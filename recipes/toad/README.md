@@ -24,13 +24,6 @@ talks ACP to it over stdin and stdout. tinyhand reads its usual config; set
 `TINYHAND_CONFIG` before the command to pick another. Toad's bundled agent
 list cannot be extended from outside, so `toad acp` is the way in.
 
-With the [overlay](../overlay/) recipe, tinyhand works on a copy-on-write view
-and its commits come out as branch `tinyhand/<name>`:
-
-```bash
-toad acp --title tinyhand "<recipes>/overlay/bin/tinyhand-overlay <name> --acp" .
-```
-
 ## What works and what doesn't
 
 | Feature | In Toad |

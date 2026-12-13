@@ -16,7 +16,7 @@ change of its own.
 | Recipe | What it is | Benchmark |
 |---|---|---|
 | [freehand-parity](freehand-parity/) | Freehand's measured first message, for comparing with Freehand | 20/24 (30008ea), 21/24 (a5ce58c) |
-| [overlay](overlay/) | runs tinyhand on a copy-on-write view of the repository; commits come out as a branch | none |
+| [sandbox](sandbox/) | the command sandbox with git under your identity, and the overlay: a copy-on-write view of the repository whose commits come out as a branch | none |
 | [t3-acp](t3-acp/) | tinyhand as an ACP agent in T3 Code | none |
 | [toad](toad/) | tinyhand in Toad, a terminal UI for ACP agents (untested) | none |
 
