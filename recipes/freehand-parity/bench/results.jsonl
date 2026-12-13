@@ -1,2 +1,2 @@
-{"date": "2026-12-12", "cycle": 7, "tinyhand": "a5ce58c", "model": "qwen4-35b-a3b-unsloth-ud-iq4_xs IQ4_XS", "taskset": "part1 (8 tasks x 3)", "passed": 21, "trials": 24, "model_s": 9764, "rig": "~/context-economics start_cycle7_long.sh"}
-{"date": "2026-12-12", "cycle": 8, "tinyhand": "30008ea", "model": "qwen4-35b-a3b-unsloth-ud-iq4_xs IQ4_XS", "taskset": "part1 (8 tasks x 3)", "passed": 20, "trials": 24, "model_s": 8226, "rig": "~/context-economics start_cycle8_long.sh"}
+{"date": "2026-12-12", "cycle": 7, "tinyhand": "a5ce58c", "model": "qwen4-35b-a3b-unsloth-ud-iq4_xs IQ4_XS", "taskset": "part1 (8 tasks x 3)", "passed": 21, "trials": 24, "model_s": 9764}
+{"date": "2026-12-12", "cycle": 8, "tinyhand": "30008ea", "model": "qwen4-35b-a3b-unsloth-ud-iq4_xs IQ4_XS", "taskset": "part1 (8 tasks x 3)", "passed": 20, "trials": 24, "model_s": 8226}
