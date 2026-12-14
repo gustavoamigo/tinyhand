@@ -28,7 +28,7 @@ Six design principles shape the whole tool.
   `tinyhand/prompts/` and is loaded with `include_str!`. Nothing the model
   sees is written in the Rust code (§5).
 * **Small binary.** The release profile is size-optimized: `opt-level = "z"`,
-  fat LTO, `strip`, `panic = "abort"`. The binary is ~2.7 MB on x86_64
+  fat LTO, `strip`, `panic = "abort"`. The binary is ~2.9 MB on x86_64
   Linux, and fully static with the Alpine container build (§2).
 
 ## 2. Repository & Workspace Layout
@@ -88,7 +88,7 @@ cargo build --release --no-default-features # tinyhand without the embedded sand
 cargo build --release -p mcp-cli            # the companion MCP CLI
 ```
 
-Binaries land in `target/release/`. The default gnu build is ~2.7 MB on
+Binaries land in `target/release/`. The default gnu build is ~2.9 MB on
 x86_64 Linux and dynamically linked. The verified route to a fully static
 binary is an Alpine container build. The benchmark rig builds its static
 binary this way; `docker` works the same.
@@ -97,7 +97,7 @@ binary this way; `docker` works the same.
 podman run --rm -v "$PWD":/src:Z -v "$HOME/.cargo/registry":/usr/local/cargo/registry:Z -w /src \
   -e CARGO_TARGET_DIR=/src/target/alpine docker.io/library/rust:alpine \
   sh -c "apk add -q musl-dev gcc make cmake perl && cargo build --release"
-# -> target/alpine/release/tinyhand, static-pie, about 2.8 MB
+# -> target/alpine/release/tinyhand, static-pie, about 3.0 MB
 ```
 
 A host musl build is an untested alternative. It needs
