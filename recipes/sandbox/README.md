@@ -20,7 +20,7 @@ read the system folders, and it cannot touch your home folder (`~/.ssh`,
 The sandbox is a build feature, turned on with `TINYHAND_SANDBOX=1`:
 
 ```bash
-cargo build --release --features sandbox
+cargo install --git https://github.com/gustavoamigo/tinyhand tinyhand --features sandbox
 TINYHAND_SANDBOX=1 tinyhand --config recipes/sandbox/config.json "<task>"
 ```
 

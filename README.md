@@ -17,6 +17,16 @@ reference is [SPEC.md](SPEC.md); this README is the user's start.
 
 ## Install & build
 
+Install from GitHub with a Rust toolchain; the binaries go to `~/.cargo/bin`:
+
+```bash
+cargo install --git https://github.com/gustavoamigo/tinyhand tinyhand                     # tinyhand
+cargo install --git https://github.com/gustavoamigo/tinyhand tinyhand --features sandbox  # with the sandbox
+cargo install --git https://github.com/gustavoamigo/tinyhand mcp-cli                      # the companion MCP CLI
+```
+
+Or build from a clone:
+
 ```bash
 cargo build --release                      # tinyhand only (default member)
 cargo build --release --features sandbox   # with the embedded nono sandbox

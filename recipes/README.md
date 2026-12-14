@@ -13,12 +13,14 @@ for a model or a key, or carries everything itself.
 
 Every recipe needs tinyhand built and a model configured.
 
-1. Build tinyhand and put it on your `PATH`:
+1. Install tinyhand with a Rust toolchain. It goes to `~/.cargo/bin`, which
+   a Rust install puts on your `PATH`:
 
    ```bash
-   cargo build --release
-   cp target/release/tinyhand ~/.local/bin/
+   cargo install --git https://github.com/gustavoamigo/tinyhand tinyhand
    ```
+
+   Add `--features sandbox` for the sandbox recipe.
 
 2. Configure a model in `~/.config/tinyhand/config.json`. This is your
    private config: it holds your providers, models and keys, and every recipe
