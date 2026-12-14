@@ -156,6 +156,30 @@ tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
   are skipped. `exit`/`quit` end the session. A turn error is printed
   (`tinyhand: <error>`) without ending the REPL. The same `Agent` is reused
   across turns, along with its usage baseline (§10).
+* **Session commands:** a line is a command only when its first word is
+  exactly one of the known command names; every other line — including one
+  that starts with `/` (`/etc/hosts is wrong`) — goes to the model
+  unchanged. The REPL and ACP prompts take commands (§12); single-shot mode
+  takes none: there every argument is the prompt. A command's line and its
+  reply are never added to the transcript and never sent to the model. In
+  the REPL the reply is printed. An unknown argument gets a one-line usage
+  reply, not an error.
+
+  | Command | What it does |
+  | :-- | :-- |
+  | `/model` | Replies with the session's model and effort and the configured aliases |
+  | `/model <alias>` | Switches the model; the effort resets to the new model's configured value |
+  | `/model <alias> <effort>` | Switches the model and sets the effort |
+  | `/model <effort>` | Sets the effort alone, when the value is one the model takes |
+
+  The effort setting exists only for a model whose config sets
+  `reasoning_effort`. Its values are `low`, `medium`, `high`, plus the
+  configured value when it is another one (for example `xhigh`), in that
+  order. It starts at the configured value; a change applies to the
+  session's later requests as `reasoning_effort`. Switching model resets it
+  to the new model's configured value. A model without `reasoning_effort`
+  has no effort setting and its requests are unchanged. An unknown alias or
+  a value the model does not take is refused with the valid ones.
 * **Frontend:** the CLI prints assistant text to stdout. Tool calls and
   results go to stderr: `[tool] <name> <arguments>` and a 200-character
   `[result]` preview. The cancel flag is reset before every turn.
@@ -268,7 +292,7 @@ environment variables named by `api_key_env`, or in the user config as
 | `providers.<name>.api_key` | — | The API key itself; only in the user config, which must not be group- or other-readable. A provider sets this or `api_key_env`, not both |
 | `models.<alias>.provider` | — | Provider name (required) |
 | `models.<alias>.id` | — | Model id sent on the wire (required) |
-| `models.<alias>.reasoning_effort` | — | Sent as `reasoning_effort` on every openai request when set |
+| `models.<alias>.reasoning_effort` | — | Sent as `reasoning_effort` on every openai request when set; the session's effort setting (§3, §12) starts at it and can change it |
 | `models.<alias>.max_output_tokens` | — | `max_tokens` on the openai wire; replaces the 16384 default on the anthropic wire; also the compaction summary cap base (§10) |
 | `models.<alias>.context_window` | — | The model's window in tokens: the compaction threshold base (§10) and the summary cap |
 | `models.<alias>.send_reasoning` | auto | `"true"`/`"on"`/`"false"`/`"off"` override; auto sends earlier `reasoning_content` back for qwen[3-9]/qwq, deepseek-reasoner/v3.2+/flash/r\d+/v4+, kimi-k2+, glm-4.5+/glm-5+, minimax-m2+ (§9) |
@@ -674,13 +698,13 @@ responses and cancels while a prompt runs. stdout is mutex-guarded.
 | Method | Behavior |
 | :----- | :------- |
 | `initialize` | Records `clientCapabilities.elicitation.form` (presence enables the `ask_user` tool and `elicitation/create`) and `clientInfo.name`; responds with `protocolVersion: 1`, `agentCapabilities` (`loadSession: true`, `sessionCapabilities.list`, `promptCapabilities: {image: false, audio: false, embeddedContext: true}`) and `agentInfo` (name/title `tinyhand`, the crate version) |
-| `session/new` | Canonicalizes `cwd` (default `.`), creates a fresh transcript (§11), runs the session-start scripts (§13 — the user's, then a trusted project script; their failure fails the call with `-32603`), records `mcpServers` verbatim for the scripts and the session, and responds with `sessionId` (the transcript's file stem), `models` (`availableModels` from the configured aliases, `currentModelId` = `default_model`) and the `model` `configOptions` selector. The session's model alias starts at `default_model`; when that is unset the alias is empty and prompts fail with an unknown-alias error until the client selects a model |
-| `session/prompt` | Joins the prompt's text blocks with `\n`; rejects a second concurrent prompt on the same session (`-32603`) and an unknown session (`-32602`); resets the cancel flag; runs the agent loop (§7) and responds `stopReason: "end_turn"` or `"cancelled"`, or the error (`-32603`) |
+| `session/new` | Canonicalizes `cwd` (default `.`), creates a fresh transcript (§11), runs the session-start scripts (§13 — the user's, then a trusted project script; their failure fails the call with `-32603`), records `mcpServers` verbatim for the scripts and the session, and responds with `sessionId` (the transcript's file stem), `models` (`availableModels` from the configured aliases, `currentModelId` = `default_model`) and the `configOptions` list (the model selector, plus the effort selector when the model has one). The session's model alias starts at `default_model`; when that is unset the alias is empty and prompts fail with an unknown-alias error until the client selects a model |
+| `session/prompt` | Joins the prompt's text blocks with `\n`; a prompt that is a session command (§3) never reaches the model: the command runs, its reply goes out as `agent_message_chunk` text, and the turn ends with `end_turn`; otherwise it rejects a second concurrent prompt on the same session (`-32603`) and an unknown session (`-32602`), resets the cancel flag, runs the agent loop (§7) and responds `stopReason: "end_turn"` or `"cancelled"`, or the error (`-32603`) |
 | `session/cancel` | Sets the session's cancel flag, kills the running bash process group, and unblocks any pending elicitation with `action: "cancel"` (the model receives `[elicitation cancelled; no answer provided]`); responds `{}` |
 | `session/list` | Enumerates `<cwd>/.tinyhand/sessions/*.jsonl` (the client's `cwd`, else the process cwd) as `{sessionId, cwd, title, updatedAt}` (`updatedAt` = the file's mtime, ISO 8601 UTC), plus in-memory sessions not yet on disk |
 | `session/load` | Finds the transcript (in-memory session, else `<cwd>/.tinyhand/sessions/<id>.jsonl`; unknown → `-32602`), re-runs the session-start scripts (§13) with the request's `cwd` and `mcpServers`, rewriting `session.env` from scratch so a reopened session gets fresh MCP settings (their text is discarded — the first message is already in the history; a failure fails the call with `-32603`), registers it so prompts work on it, replays the transcript as `session/update` notifications (user text, assistant text, completed tool calls), and responds with the `configOptions` |
 | `session/set_model` | Switches the session's model alias (`{sessionId, modelId}`); unknown session or model → `-32602`; responds `{}` |
-| `session/set_config_option` | The ACP v1 option change (`{sessionId, configId, value}`); only `configId: "model"` is known (anything else → `-32602`); shares the model-switch code path and responds with the full `configOptions` list |
+| `session/set_config_option` | The ACP v1 option change (`{sessionId, configId, value}`); `configId: "model"` switches the model, `"effort"` sets the session's effort — an error when the model has no effort setting or the value is not one it takes; anything else → `-32602`; responds with the full `configOptions` list |
 
 Any other method → `-32601` (`method not found`). Malformed JSON lines are
 skipped. A message without a method but with an id is routed to a pending
@@ -693,6 +717,11 @@ agent-initiated request.
   "execute"`, `title` — the bash `description` argument when present, else
   the tool name — `status: "in_progress"`, `rawInput`), and
   `tool_call_update` (`status: "completed"`, the output as text content).
+* `available_commands_update`, after the `session/new` and `session/load`
+  responses: the session commands (§3), each with a description and an
+  input hint.
+* `config_option_update` with the full option list when a `/model` command
+  changes the session's model or effort, so the client's pickers follow.
 * `elicitation/create` (agent → client) when the model calls `ask_user`
   and the client advertised `elicitation.form`: `mode: "form"`, the
   question as `message`, a schema requiring an `answer` string. `accept`
@@ -702,7 +731,12 @@ agent-initiated request.
 
 The `model` config option is a `select` over the configured aliases
 (`value` = alias, `name` = `alias (id)`). It is returned by `session/new`,
-by `session/load` and by `session/set_config_option`.
+by `session/load` and by `session/set_config_option`. When the current
+model's config sets `reasoning_effort`, a second option follows it:
+`effort`, a `select` with category `thought_level`, whose values are `low`,
+`medium`, `high`, plus the configured value when it is another one, in that
+order, and whose `currentValue` is the effort in effect. It is present only
+while the model has an effort setting.
 
 Verified end-to-end with T3 Code 0.1.13. Zed is untested.
 

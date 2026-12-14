@@ -29,7 +29,9 @@ const JSONRPC: &str = "2.0";
 struct SessionHandle {
     cwd: PathBuf,
     session_path: PathBuf,
-    model_alias: Option<String>,
+    /// The session's model and effort settings, which the `/model` command
+    /// and the config options change.
+    settings: agent::SessionSettings,
     cancel: Arc<AtomicBool>,
     child: Arc<Mutex<Option<ChildPid>>>,
     /// True while a session/prompt is running, so a second prompt is rejected.
@@ -40,12 +42,16 @@ struct SessionHandle {
     mcp_servers_json: String,
 }
 
-/// The model selector as an ACP v1 `SessionConfigOption` (select), as
-/// returned by `session/new` and `session/load`.
-fn config_options(shared: &Shared, current: Option<&str>) -> Value {
-    let current = current
-        .or(shared.config.default_model.as_deref())
-        .unwrap_or("");
+/// The session's config options as ACP v1 `SessionConfigOption`s, as
+/// returned by `session/new`, `session/load` and
+/// `session/set_config_option`: the model selector, and — only while the
+/// current model's config sets `reasoning_effort` — the effort selector
+/// after it.
+fn config_options(shared: &Shared, settings: Option<&agent::SessionSettings>) -> Value {
+    let alias = settings
+        .map(|s| s.alias().to_string())
+        .or_else(|| shared.config.default_model.clone())
+        .unwrap_or_default();
     let options: Vec<Value> = shared
         .config
         .models
@@ -58,16 +64,36 @@ fn config_options(shared: &Shared, current: Option<&str>) -> Value {
             })
         })
         .collect();
-    json!([
-        {
-            "id": "model",
-            "name": "Model",
-            "category": "model",
+    let mut opts = vec![json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": alias,
+        "options": options,
+    })];
+    // The effort option exists only while the current model has an effort
+    // setting; its current value is the effort in effect.
+    if let Some(configured) = shared
+        .config
+        .models
+        .get(&alias)
+        .and_then(|m| m.reasoning_effort.clone())
+    {
+        let current = settings.and_then(|s| s.effort()).unwrap_or(configured.as_str());
+        opts.push(json!({
+            "id": "effort",
+            "name": "Effort",
+            "category": "thought_level",
             "type": "select",
             "currentValue": current,
-            "options": options,
-        }
-    ])
+            "options": agent::effort_values(Some(&configured))
+                .iter()
+                .map(|v| json!({ "value": v, "name": v }))
+                .collect::<Vec<_>>(),
+        }));
+    }
+    json!(opts)
 }
 
 /// The ACP tool-call title: the bash `description` argument when present.
@@ -80,14 +106,20 @@ fn tool_title(call: &ToolCall, input: &Value) -> String {
         .to_string()
 }
 
-/// Switch a session's model alias; errors on unknown session/model.
+/// Switch a session's model alias; errors on unknown session/model. The
+/// session's effort resets to the new model's configured value.
 fn switch_model(shared: &mut Shared, session_id: &str, alias: &str) -> Result<(), String> {
     if !shared.config.models.contains_key(alias) {
         return Err(format!("unknown model '{alias}'"));
     }
+    let configured = shared
+        .config
+        .models
+        .get(alias)
+        .and_then(|m| m.reasoning_effort.clone());
     match shared.sessions.get_mut(session_id) {
         Some(s) => {
-            s.model_alias = Some(alias.to_string());
+            s.settings.apply_switch(alias, configured);
             Ok(())
         }
         None => Err("unknown session".into()),
@@ -400,10 +432,13 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     return;
                 }
             };
-            let mut handle = SessionHandle {
+            let handle = SessionHandle {
                 cwd: cwd.clone(),
                 session_path: session_path.clone(),
-                model_alias: None,
+                settings: agent::SessionSettings::new(
+                    &config,
+                    config.default_model.as_deref().unwrap_or(""),
+                ),
                 cancel: Arc::new(AtomicBool::new(false)),
                 child: Arc::new(Mutex::new(None)),
                 busy: Arc::new(AtomicBool::new(false)),
@@ -425,23 +460,26 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     })
                     .collect();
                 let current = shared.config.default_model.clone().unwrap_or_default();
-                handle.model_alias = Some(current.clone());
                 shared.sessions.insert(session_id.clone(), handle);
                 json!({ "availableModels": available, "currentModelId": current })
             };
             let config_options = {
                 let shared = acp.shared.lock().unwrap();
-                let current = shared
-                    .sessions
-                    .get(&session_id)
-                    .and_then(|s| s.model_alias.clone());
-                config_options(&shared, current.as_deref())
+                config_options(&shared, shared.sessions.get(&session_id).map(|s| &s.settings))
             };
             acp.respond(id, json!({
                 "sessionId": session_id,
                 "models": models,
                 "configOptions": config_options,
             }));
+            // The session commands, so the client can offer them.
+            acp.notify(
+                &session_id,
+                json!({
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": agent::available_commands(),
+                }),
+            );
         }
         "session/set_model" => {
             let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
@@ -459,20 +497,35 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
             let session_id = params.get("sessionId").and_then(|s| s.as_str()).unwrap_or("");
             let config_id = params.get("configId").and_then(|s| s.as_str()).unwrap_or("");
             let value = params.get("value").and_then(|s| s.as_str()).unwrap_or("");
-            if config_id != "model" {
-                acp.error(id, -32602, format!("unknown config option '{config_id}'"));
-                return;
-            }
             let mut shared = acp.shared.lock().unwrap();
-            if let Err(e) = switch_model(&mut shared, session_id, value) {
-                acp.error(id, -32602, e);
-                return;
+            match config_id {
+                "model" => {
+                    if let Err(e) = switch_model(&mut shared, session_id, value) {
+                        acp.error(id, -32602, e);
+                        return;
+                    }
+                }
+                "effort" => {
+                    // Only a session whose model has an effort setting has
+                    // the option; set_effort refuses the rest.
+                    let session = match shared.sessions.get_mut(session_id) {
+                        Some(s) => s,
+                        None => {
+                            acp.error(id, -32602, "unknown session".into());
+                            return;
+                        }
+                    };
+                    if let Err(e) = session.settings.set_effort(value) {
+                        acp.error(id, -32602, e);
+                        return;
+                    }
+                }
+                other => {
+                    acp.error(id, -32602, format!("unknown config option '{other}'"));
+                    return;
+                }
             }
-            let current = shared
-                .sessions
-                .get(session_id)
-                .and_then(|s| s.model_alias.clone());
-            let opts = config_options(&shared, current.as_deref());
+            let opts = config_options(&shared, shared.sessions.get(session_id).map(|s| &s.settings));
             acp.respond(id, json!({ "configOptions": opts }));
         }
         "session/prompt" => {
@@ -490,7 +543,56 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 })
                 .unwrap_or_default();
 
-            let (cwd, session_path, cancel, model_alias, form_elicitation, busy, session_start_text, mcp_servers_json, client_name) = {
+            // A session command never reaches the model: it runs here, its
+            // reply goes out as agent text, and the turn ends. Its line and
+            // reply are never added to the transcript.
+            if agent::parse_command(&text).is_some() {
+                let (reply, changed) = {
+                    let mut shared = acp.shared.lock().unwrap();
+                    if !shared.sessions.contains_key(&session_id) {
+                        acp.error(id, -32602, "unknown session".into());
+                        return;
+                    }
+                    let config = shared.config.clone();
+                    let session = shared.sessions.get_mut(&session_id).unwrap();
+                    let before = (
+                        session.settings.alias().to_string(),
+                        session.settings.effort().map(String::from),
+                    );
+                    let reply = agent::run_command(&config, &mut session.settings, &text)
+                        .unwrap_or_default();
+                    let changed = (
+                        session.settings.alias().to_string(),
+                        session.settings.effort().map(String::from),
+                    ) != before;
+                    (reply, changed)
+                };
+                acp.notify(
+                    &session_id,
+                    json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": reply },
+                    }),
+                );
+                // A command that changed the model or effort pushes the
+                // full option list, so the client's pickers follow.
+                if changed {
+                    let shared = acp.shared.lock().unwrap();
+                    let opts =
+                        config_options(&shared, shared.sessions.get(&session_id).map(|s| &s.settings));
+                    acp.notify(
+                        &session_id,
+                        json!({
+                            "sessionUpdate": "config_option_update",
+                            "configOptions": opts,
+                        }),
+                    );
+                }
+                acp.respond(id, json!({ "stopReason": "end_turn" }));
+                return;
+            }
+
+            let (cwd, session_path, cancel, model_alias, effort, form_elicitation, busy, session_start_text, mcp_servers_json, client_name) = {
                 let shared = acp.shared.lock().unwrap();
                 match shared.sessions.get(&session_id) {
                     Some(s) => {
@@ -502,7 +604,8 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                             s.cwd.clone(),
                             s.session_path.clone(),
                             s.cancel.clone(),
-                            s.model_alias.clone(),
+                            s.settings.alias().to_string(),
+                            s.settings.effort().map(String::from),
                             shared.form_elicitation,
                             s.busy.clone(),
                             s.session_start_text.clone(),
@@ -526,13 +629,17 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
             let (tx, rx) = mpsc::channel::<Result<bool, String>>();
             std::thread::spawn(move || {
                 let config = shared2.lock().unwrap().config.clone();
-                let model = match config.resolve(model_alias.as_deref()) {
+                let mut model = match config.resolve(Some(model_alias.as_str())) {
                     Ok(m) => m,
                     Err(e) => {
                         let _ = tx.send(Err(e));
                         return;
                     }
                 };
+                // The session's effort, when it has one, goes out as
+                // reasoning_effort; a model whose config sets none is
+                // unchanged.
+                model.reasoning_effort = effort;
                 let mut agent = Agent::new(config, model, session_path, cwd);
                 agent.include_ask_user = form_elicitation;
                 agent.start_mode = "acp".into();
@@ -680,7 +787,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 let alias = shared
                     .sessions
                     .get(session_id)
-                    .and_then(|s| s.model_alias.clone())
+                    .map(|s| s.settings.alias().to_string())
                     .or_else(|| shared.config.default_model.clone())
                     .unwrap_or_default();
                 shared
@@ -699,10 +806,14 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
             // Register the loaded session so session/prompt works on it.
             let config_options = {
                 let mut shared = acp.shared.lock().unwrap();
+                let settings = agent::SessionSettings::new(
+                    &shared.config,
+                    shared.config.default_model.as_deref().unwrap_or(""),
+                );
                 shared.sessions.entry(session_id.to_string()).or_insert_with(|| SessionHandle {
                     cwd,
                     session_path: path.clone(),
-                    model_alias: None,
+                    settings,
                     cancel: Arc::new(AtomicBool::new(false)),
                     child: Arc::new(Mutex::new(None)),
                     busy: Arc::new(AtomicBool::new(false)),
@@ -711,11 +822,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     session_start_text: String::new(),
                     mcp_servers_json: mcp_servers,
                 });
-                let current = shared
-                    .sessions
-                    .get(session_id)
-                    .and_then(|s| s.model_alias.clone());
-                config_options(&shared, current.as_deref())
+                config_options(&shared, shared.sessions.get(session_id).map(|s| &s.settings))
             };
             // Replay entries as session/update chunks.
             for m in agent::load_context(&path) {
@@ -755,6 +862,14 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 }
             }
             acp.respond(id, json!({ "configOptions": config_options }));
+            // The session commands, so the client can offer them.
+            acp.notify(
+                session_id,
+                json!({
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": agent::available_commands(),
+                }),
+            );
         }
         other => acp.error(id, -32601, format!("method not found: {other}")),
     }

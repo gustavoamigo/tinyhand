@@ -2225,6 +2225,258 @@ fn is_context_overflow(body: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Session commands
+// ---------------------------------------------------------------------------
+
+/// A known session command: its name — the first word that makes a line a
+/// command — the description and input hint `available_commands_update`
+/// reports, and the handler that reads and writes the session's settings
+/// and returns the reply.
+struct SessionCommand {
+    name: &'static str,
+    description: &'static str,
+    hint: &'static str,
+    run: fn(&Config, &mut SessionSettings, &[String]) -> String,
+}
+
+/// Every known session command, in the order `available_commands_update`
+/// lists them. A line is a command only when its first word is exactly one
+/// of these names; every other line goes to the model unchanged.
+const COMMANDS: &[SessionCommand] = &[SessionCommand {
+    name: "/model",
+    description: "Show or change the session's model and reasoning effort",
+    hint: "[alias [effort]]",
+    run: model_command,
+}];
+
+/// The ACP `available_commands_update` entries: every known command with
+/// its description and input hint.
+pub fn available_commands() -> Vec<Value> {
+    COMMANDS
+        .iter()
+        .map(|c| {
+            json!({
+                "name": c.name,
+                "description": c.description,
+                "input": { "hint": c.hint },
+            })
+        })
+        .collect()
+}
+
+/// Split a line into a command name and its arguments when the line is a
+/// session command: its first word is exactly one of the known command
+/// names. Every other line — including one that starts with `/` but is not
+/// a command — is `None` and goes to the model unchanged.
+pub fn parse_command(line: &str) -> Option<(&'static str, Vec<String>)> {
+    let mut words = line.split_whitespace();
+    let first = words.next()?;
+    let command = COMMANDS.iter().find(|c| c.name == first)?;
+    Some((command.name, words.map(String::from).collect()))
+}
+
+/// Run a session command against the session's settings and return its
+/// reply, or `None` when the line is not a command. The reply reaches the
+/// user only: it is never added to the transcript and never sent to the
+/// model. The frontend applies whatever the command changed in `settings`
+/// to the session's next request.
+pub fn run_command(config: &Config, settings: &mut SessionSettings, line: &str) -> Option<String> {
+    let (name, args) = parse_command(line)?;
+    let command = COMMANDS.iter().find(|c| c.name == name)?;
+    Some((command.run)(config, settings, &args))
+}
+
+/// A session's model and effort settings: what the session commands read
+/// and write. Each frontend keeps one per session — the CLI beside its
+/// `Agent`, the ACP frontend in its session handle — and applies them to
+/// the session's next request.
+#[derive(Clone)]
+pub struct SessionSettings {
+    /// The session's model alias.
+    alias: String,
+    /// The `reasoning_effort` the current model's config sets. `None`
+    /// when it sets none: the session then has no effort setting and its
+    /// requests are unchanged.
+    configured_effort: Option<String>,
+    /// The effort in effect: the configured value until the user changes
+    /// it, and `None` exactly when there is no effort setting.
+    effort: Option<String>,
+}
+
+impl SessionSettings {
+    /// The settings for a model alias: the effort starts at the model's
+    /// configured value.
+    pub fn new(config: &Config, alias: &str) -> Self {
+        let configured_effort = config.models.get(alias).and_then(|m| m.reasoning_effort.clone());
+        Self {
+            alias: alias.to_string(),
+            configured_effort: configured_effort.clone(),
+            effort: configured_effort,
+        }
+    }
+
+    /// The model alias in use.
+    pub fn alias(&self) -> &str {
+        &self.alias
+    }
+
+    /// The `reasoning_effort` the current model's config sets, `None`
+    /// when it sets none.
+    pub fn configured_effort(&self) -> Option<&str> {
+        self.configured_effort.as_deref()
+    }
+
+    /// The effort in effect, `None` when the model has no effort setting.
+    pub fn effort(&self) -> Option<&str> {
+        self.effort.as_deref()
+    }
+
+    /// The effort values the session's model takes: `low`, `medium`,
+    /// `high`, plus the configured value when it is another one, in that
+    /// order. Empty when the model has no effort setting.
+    pub fn effort_values(&self) -> Vec<String> {
+        effort_values(self.configured_effort.as_deref())
+    }
+
+    /// Switch to another model alias: the effort resets to the new model's
+    /// configured value. Errors on an unknown alias.
+    pub fn switch_model(&mut self, config: &Config, alias: &str) -> Result<(), String> {
+        if !config.models.contains_key(alias) {
+            return Err(format!("unknown model '{alias}'"));
+        }
+        let configured_effort = config.models.get(alias).and_then(|m| m.reasoning_effort.clone());
+        self.apply_switch(alias, configured_effort);
+        Ok(())
+    }
+
+    /// Switch to a model alias carrying the configured effort it sets; the
+    /// effort resets to it. The frontends use this once they have validated
+    /// the alias against the config.
+    pub fn apply_switch(&mut self, alias: &str, configured_effort: Option<String>) {
+        self.alias = alias.to_string();
+        self.configured_effort = configured_effort;
+        self.effort = self.configured_effort.clone();
+    }
+
+    /// Set the session's effort. Errors when the model has no effort
+    /// setting or the value is not one it takes.
+    pub fn set_effort(&mut self, value: &str) -> Result<(), String> {
+        if self.configured_effort.is_none() {
+            return Err("the model has no effort setting".into());
+        }
+        if !self.effort_values().iter().any(|v| v == value) {
+            return Err(format!(
+                "unknown effort '{value}'; valid efforts: {}",
+                self.effort_values().join(", ")
+            ));
+        }
+        self.effort = Some(value.to_string());
+        Ok(())
+    }
+}
+
+/// The effort values a model takes: `low`, `medium`, `high`, plus the
+/// configured value when it is another one, in that order. Empty when the
+/// model configures no effort: it has no effort setting, so it takes no
+/// effort value.
+pub fn effort_values(configured: Option<&str>) -> Vec<String> {
+    let Some(configured) = configured else {
+        return Vec::new();
+    };
+    let mut values = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
+    if !values.iter().any(|v| v == configured) {
+        values.push(configured.to_string());
+    }
+    values
+}
+
+/// `/model`: with no argument, the session's model, effort and the
+/// configured aliases; with an alias, a model switch — the effort resets
+/// to the new model's configured value; with an effort value, the effort
+/// alone. An unknown alias or a value the model does not take is refused
+/// with the valid ones; unknown arguments get the usage line.
+fn model_command(config: &Config, settings: &mut SessionSettings, args: &[String]) -> String {
+    let efforts = settings
+        .configured_effort()
+        .map(|_| settings.effort_values().join(", "));
+    match args.len() {
+        0 => status_reply(config, settings),
+        1 => {
+            let arg = args[0].as_str();
+            if config.models.contains_key(arg) {
+                if settings.switch_model(config, arg).is_ok() {
+                    status_reply(config, settings)
+                } else {
+                    unknown_model_reply(config, arg, None)
+                }
+            } else if settings.effort_values().iter().any(|v| v == arg) {
+                settings
+                    .set_effort(arg)
+                    .map(|()| status_reply(config, settings))
+                    .unwrap_or_else(|e| e)
+            } else {
+                unknown_model_reply(config, arg, efforts)
+            }
+        }
+        2 => {
+            let (alias, effort) = (args[0].as_str(), args[1].as_str());
+            if !config.models.contains_key(alias) {
+                return unknown_model_reply(config, alias, None);
+            }
+            let target = config.models.get(alias).and_then(|m| m.reasoning_effort.as_deref());
+            if target.is_none() {
+                return format!("model '{alias}' sets no reasoning effort");
+            }
+            let values = effort_values(target);
+            if !values.iter().any(|v| v == effort) {
+                return format!("unknown effort '{effort}'; valid efforts: {}", values.join(", "));
+            }
+            // Both were validated above, so neither can fail here.
+            settings.switch_model(config, alias).ok();
+            settings.set_effort(effort).ok();
+            status_reply(config, settings)
+        }
+        _ => "usage: /model [alias [effort]]".to_string(),
+    }
+}
+
+/// The `/model` status every successful outcome replies with: the
+/// session's model and effort, then the configured aliases.
+fn status_reply(config: &Config, settings: &SessionSettings) -> String {
+    let model = match config.models.get(settings.alias()) {
+        Some(def) => format!("{} ({})", settings.alias(), def.id),
+        None => "(none)".to_string(),
+    };
+    format!(
+        "model: {model}\neffort: {}\naliases: {}",
+        settings.effort().unwrap_or("none"),
+        alias_list(config),
+    )
+}
+
+/// The refusal for an argument that is neither a configured alias nor an
+/// effort the session's model takes: it names the valid ones.
+fn unknown_model_reply(config: &Config, arg: &str, efforts: Option<String>) -> String {
+    let mut reply = format!("unknown model '{arg}'; valid models: {}", alias_list(config));
+    if let Some(efforts) = efforts {
+        reply.push_str("; valid efforts: ");
+        reply.push_str(&efforts);
+    }
+    reply
+}
+
+/// The configured model aliases, sorted.
+fn alias_list(config: &Config) -> String {
+    let mut keys: Vec<&str> = config.models.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    if keys.is_empty() {
+        "<none>".to_string()
+    } else {
+        keys.join(", ")
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The agent loop
 // ---------------------------------------------------------------------------
 
@@ -3043,6 +3295,108 @@ mod tests {
         let expected: Vec<&str> = MEASURED_SYSTEM_PROMPT.lines().filter(|l| !l.starts_with("Tools:")).collect();
         assert_eq!(without_tools, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A config for the session-command tests: one model with a configured
+    /// effort that is not one of low/medium/high, one without.
+    fn command_config() -> Config {
+        serde_json::from_str(
+            r#"{
+              "default_model": "q",
+              "providers": { "local": { "wire": "openai", "url": "http://127.0.0.1:9/v1" } },
+              "models": {
+                "q":     { "provider": "local", "id": "q-model", "reasoning_effort": "xhigh" },
+                "plain": { "provider": "local", "id": "plain-model" }
+              }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn command_recognition_uses_the_first_word_only() {
+        // A line is a command only when its first word is exactly a known
+        // command name.
+        let (name, args) = parse_command("/model").unwrap();
+        assert_eq!(name, "/model");
+        assert!(args.is_empty());
+        let (name, args) = parse_command("/model  other  high").unwrap();
+        assert_eq!(name, "/model");
+        assert_eq!(args, vec!["other".to_string(), "high".to_string()]);
+        // Any other line goes to the model, even one starting with a slash.
+        assert!(parse_command("/etc/hosts is wrong").is_none());
+        assert!(parse_command("/modelx").is_none());
+        assert!(parse_command("/Model").is_none());
+        assert!(parse_command("model").is_none());
+        assert!(parse_command("").is_none());
+        assert!(parse_command("   ").is_none());
+    }
+
+    #[test]
+    fn available_commands_lists_every_known_command() {
+        let cmds = available_commands();
+        assert_eq!(cmds.len(), COMMANDS.len());
+        let model = cmds.iter().find(|c| c["name"] == "/model").expect("/model listed");
+        assert!(model["description"].as_str().unwrap().contains("model"), "{model}");
+        assert!(model["input"]["hint"].as_str().is_some(), "{model}");
+    }
+
+    #[test]
+    fn effort_setting_starts_configured_and_resets_on_model_switch() {
+        let config = command_config();
+        let mut settings = SessionSettings::new(&config, "q");
+        assert_eq!(settings.configured_effort(), Some("xhigh"));
+        assert_eq!(settings.effort(), Some("xhigh"));
+        // low, medium, high, plus the configured value when it is another one.
+        assert_eq!(settings.effort_values(), vec!["low", "medium", "high", "xhigh"]);
+        settings.set_effort("low").unwrap();
+        assert_eq!(settings.effort(), Some("low"));
+        // Switching resets to the new model's configured value.
+        settings.switch_model(&config, "plain").unwrap();
+        assert_eq!(settings.alias(), "plain");
+        assert_eq!(settings.effort(), None);
+        assert!(settings.effort_values().is_empty());
+        // A model without an effort setting takes no effort value.
+        assert!(settings.set_effort("low").is_err());
+        // A value the model does not take, and an unknown alias, are errors.
+        let mut settings = SessionSettings::new(&config, "q");
+        assert!(settings.set_effort("bogus").is_err());
+        assert!(settings.switch_model(&config, "nope").is_err());
+    }
+
+    #[test]
+    fn model_command_replies_switches_and_refuses() {
+        let config = command_config();
+        let mut settings = SessionSettings::new(&config, "q");
+        // No argument: the status with model, effort and aliases.
+        let reply = run_command(&config, &mut settings, "/model").unwrap();
+        assert_eq!(reply, "model: q (q-model)\neffort: xhigh\naliases: plain, q");
+        // An effort value alone sets the effort.
+        let reply = run_command(&config, &mut settings, "/model low").unwrap();
+        assert!(reply.contains("effort: low"), "{reply}");
+        assert_eq!(settings.effort(), Some("low"));
+        // An alias switches and resets the effort to the configured value.
+        let reply = run_command(&config, &mut settings, "/model plain").unwrap();
+        assert!(reply.contains("model: plain (plain-model)"), "{reply}");
+        assert!(reply.contains("effort: none"), "{reply}");
+        // Alias plus effort switches and sets it.
+        let mut settings = SessionSettings::new(&config, "plain");
+        let reply = run_command(&config, &mut settings, "/model q medium").unwrap();
+        assert!(reply.contains("model: q (q-model)"), "{reply}");
+        assert!(reply.contains("effort: medium"), "{reply}");
+        // Refusals name the valid ones.
+        let reply = run_command(&config, &mut settings, "/model bogus").unwrap();
+        assert!(reply.contains("unknown model 'bogus'"), "{reply}");
+        assert!(reply.contains("valid models: plain, q"), "{reply}");
+        assert!(reply.contains("valid efforts: low, medium, high, xhigh"), "{reply}");
+        // A model without an effort setting takes no effort with it.
+        let reply = run_command(&config, &mut settings, "/model plain low").unwrap();
+        assert_eq!(reply, "model 'plain' sets no reasoning effort");
+        // Unknown arguments get a one-line usage reply, not an error.
+        let reply = run_command(&config, &mut settings, "/model q low extra").unwrap();
+        assert_eq!(reply, "usage: /model [alias [effort]]");
+        // A non-command line is not a command.
+        assert!(run_command(&config, &mut settings, "/etc/hosts is wrong").is_none());
     }
 
     #[test]

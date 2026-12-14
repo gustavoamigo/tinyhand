@@ -210,6 +210,9 @@ fn main() {
         None => {
             // Interactive mode: one turn per stdin line.
             eprintln!("tinyhand interactive (model: {}, session: {})", model_alias_or_default(&agent), session_path.display());
+            // Session commands (/model …) are handled here; every other
+            // line goes to the model. Single-shot mode takes no commands.
+            let mut settings = agent::SessionSettings::new(&agent.config, &agent.model.alias);
             let stdin = io::stdin();
             for line in stdin.lock().lines() {
                 let Ok(line) = line else { break };
@@ -219,6 +222,22 @@ fn main() {
                 }
                 if line == "exit" || line == "quit" {
                     break;
+                }
+                // A command's line and reply never reach the transcript or
+                // the model: print the reply and apply its changes.
+                if let Some(reply) = agent::run_command(&agent.config, &mut settings, &line) {
+                    println!("{reply}");
+                    let _ = io::stdout().flush();
+                    match agent.config.resolve(Some(settings.alias())) {
+                        Ok(mut model) => {
+                            // The session's effort, when it has one, goes
+                            // out as reasoning_effort.
+                            model.reasoning_effort = settings.effort().map(String::from);
+                            agent.model = model;
+                        }
+                        Err(e) => eprintln!("tinyhand: {e}"),
+                    }
+                    continue;
                 }
                 cancel.store(false, Ordering::Relaxed);
                 if let Err(e) = agent.run(Some(&line), &mut fe) {

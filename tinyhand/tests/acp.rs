@@ -78,6 +78,18 @@ impl AcpClient {
         }
     }
 
+    /// Wait for a `session/update` notification of the given kind.
+    fn await_update(&self, kind: &str) -> Value {
+        loop {
+            let m = self.rx.recv_timeout(Duration::from_secs(60)).expect("timed out waiting for update");
+            if m.get("method").and_then(Value::as_str) == Some("session/update")
+                && m["params"]["update"]["sessionUpdate"] == kind
+            {
+                return m;
+            }
+        }
+    }
+
     /// Wait for an agent-initiated request (e.g. elicitation/create).
     fn await_request(&self, method: &str) -> Value {
         loop {
@@ -692,5 +704,226 @@ fn config_flag_selects_the_config_file() {
 
     // The model id from the --config file reached the provider.
     assert_eq!(mock.requests()[0]["model"], json!("config-flag-model"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn available_commands_update_after_new_and_load() {
+    // After session/new and session/load the agent announces the session
+    // commands, each with a description and an input hint.
+    let dir = tmpdir("availcmds");
+    let mock = common::MockProvider::start(vec![text_response("continued")]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+
+    // A session file to load.
+    let sessions = dir.join(".tinyhand/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("loaded.jsonl"),
+        "{\"role\":\"system\",\"content\":\"sys\"}\n",
+    )
+    .unwrap();
+
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    client.await_response(2, &mut updates);
+    let cmds = client.await_update("available_commands_update");
+    let list = cmds["params"]["update"]["availableCommands"]
+        .as_array()
+        .expect("availableCommands");
+    let model = list.iter().find(|c| c["name"] == "/model").expect("/model listed");
+    assert!(model["description"].as_str().unwrap().contains("model"), "{model}");
+    assert!(model["input"]["hint"].as_str().is_some(), "{model}");
+
+    client.request(3, "session/load", json!({ "sessionId": "loaded", "cwd": dir.to_string_lossy() }));
+    client.await_response(3, &mut updates);
+    let cmds2 = client.await_update("available_commands_update");
+    let list2 = cmds2["params"]["update"]["availableCommands"]
+        .as_array()
+        .expect("availableCommands");
+    assert!(list2.iter().any(|c| c["name"] == "/model"), "{list2:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn effort_option_follows_the_models_configured_effort() {
+    // The effort option is a select after the model option, present only
+    // while the current model's config sets reasoning_effort.
+    let dir = tmpdir("effortopt");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["reasoning_effort"] = json!("xhigh");
+    cfg["models"]["second"] = json!({ "provider": "mock", "id": "second-model" });
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    let opts = new["result"]["configOptions"].as_array().expect("configOptions");
+    assert_eq!(opts.len(), 2, "{opts:?}");
+    assert_eq!(opts[0]["id"], "model");
+    let effort = &opts[1];
+    assert_eq!(effort["id"], "effort");
+    assert_eq!(effort["name"], "Effort");
+    assert_eq!(effort["category"], "thought_level");
+    assert_eq!(effort["type"], "select");
+    assert_eq!(effort["currentValue"], "xhigh");
+    // low, medium, high, plus the configured value when it is another one.
+    let values: Vec<&str> = effort["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, vec!["low", "medium", "high", "xhigh"]);
+
+    // Switching to a model without reasoning_effort drops the option.
+    client.request(
+        3,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": "model", "value": "second" }),
+    );
+    let res = client.await_response(3, &mut updates);
+    let opts = res["result"]["configOptions"].as_array().expect("configOptions");
+    assert_eq!(opts.len(), 1, "{opts:?}");
+    assert_eq!(opts[0]["id"], "model");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_config_option_sets_the_effort() {
+    // session/set_config_option accepts configId "effort"; the new value
+    // goes out as reasoning_effort on the session's later requests.
+    let dir = tmpdir("seteffort");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["reasoning_effort"] = json!("high");
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.request(
+        3,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": "effort", "value": "low" }),
+    );
+    let res = client.await_response(3, &mut updates);
+    assert!(res.get("error").is_none(), "{res}");
+    let opts = res["result"]["configOptions"].as_array().expect("configOptions");
+    assert_eq!(opts[1]["id"], "effort");
+    assert_eq!(opts[1]["currentValue"], "low");
+
+    // A value the model does not take is an error.
+    client.request(
+        4,
+        "session/set_config_option",
+        json!({ "sessionId": session_id, "configId": "effort", "value": "bogus" }),
+    );
+    let res = client.await_response(4, &mut updates);
+    assert!(res.get("error").is_some(), "{res}");
+
+    // The session's request carries the chosen effort.
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "hi" } ] }),
+    );
+    let res = client.await_response(5, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn");
+    assert_eq!(mock.requests()[0]["reasoning_effort"], json!("low"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn model_command_replies_without_a_request_and_updates_options() {
+    // A command prompt never reaches the model: the reply goes out as
+    // agent text, the turn ends, and a change pushes config_option_update.
+    let dir = tmpdir("modelcmd");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["reasoning_effort"] = json!("high");
+    cfg["models"]["other"] =
+        json!({ "provider": "mock", "id": "other-model", "reasoning_effort": "xhigh" });
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    // /model with no argument: the status as agent text, end_turn, and no
+    // provider request and no transcript.
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/model" } ] }),
+    );
+    let res = client.await_response(3, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    let chunk = updates
+        .iter()
+        .find(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .expect("agent_message_chunk");
+    let text = chunk["params"]["update"]["content"]["text"].as_str().unwrap();
+    assert!(text.contains("model: mock (mock-model)"), "{text}");
+    assert!(text.contains("effort: high"), "{text}");
+    assert!(text.contains("aliases: mock, other"), "{text}");
+    assert!(mock.requests().is_empty(), "the command reached the model");
+    let session_file = dir.join(".tinyhand/sessions").join(format!("{session_id}.jsonl"));
+    assert!(!session_file.is_file(), "a command created a transcript");
+
+    // /model other: the switch, the effort reset, and config_option_update
+    // with the full list.
+    client.request(
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/model other" } ] }),
+    );
+    let res = client.await_response(4, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    // The update went out with the prompt, before its response.
+    let upd = updates
+        .iter()
+        .rev()
+        .find(|u| u["params"]["update"]["sessionUpdate"] == "config_option_update")
+        .expect("config_option_update");
+    let opts = upd["params"]["update"]["configOptions"].as_array().expect("configOptions");
+    assert_eq!(opts[0]["id"], "model");
+    assert_eq!(opts[0]["currentValue"], "other");
+    assert_eq!(opts[1]["id"], "effort");
+    // The effort reset to the new model's configured value.
+    assert_eq!(opts[1]["currentValue"], "xhigh");
+
+    // The next request carries the new model and its effort.
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "hi" } ] }),
+    );
+    let res = client.await_response(5, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    assert_eq!(mock.requests()[0]["model"], json!("other-model"));
+    assert_eq!(mock.requests()[0]["reasoning_effort"], json!("xhigh"));
+
+    // The transcript holds the prompt only — no command lines, no replies.
+    let msgs = common::read_jsonl(&session_file);
+    let transcript = serde_json::to_string(&msgs).unwrap();
+    assert!(transcript.contains("hi"), "{transcript}");
+    assert!(!transcript.contains("/model"), "a command line reached the transcript");
+    assert!(!transcript.contains("other-model"), "a command reply reached the transcript");
     let _ = std::fs::remove_dir_all(&dir);
 }
