@@ -207,6 +207,101 @@ fn empty_reply_is_retried_twice_then_fails() {
 }
 
 #[test]
+fn empty_reply_reasons_go_to_stderr_and_to_the_error() {
+    // Cut off at the output limit while reasoning.
+    let dir = tmpdir("empty-cut");
+    let mock = common::MockProvider::start(vec![
+        common::cut_off_empty_response("thinking"),
+        common::cut_off_empty_response("thinking"),
+        common::cut_off_empty_response("thinking"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["max_output_tokens"] = json!(32768);
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["go"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("tinyhand: empty reply 1 of 3: cut off at the output limit (32768 tokens) after 8 characters of reasoning"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("tinyhand: empty reply 2 of 3: cut off at the output limit (32768 tokens) after 8 characters of reasoning"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the model returned no assistant text or tool calls in 3 consecutive responses (3 cut off at the output limit of 32768 tokens while reasoning); no final answer was received"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Reasoning, and no cut.
+    let dir2 = tmpdir("empty-reasoning");
+    let mock2 = common::MockProvider::start(vec![
+        common::reasoning_empty_response("thinking"),
+        common::reasoning_empty_response("thinking"),
+        common::reasoning_empty_response("thinking"),
+    ]);
+    let config2 = write_config(&dir2, &mock2.config_json());
+    let out2 = run_cli(&dir2, &config2, &["go"]);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr).into_owned();
+    assert!(!out2.status.success());
+    assert!(
+        stderr2.contains("tinyhand: empty reply 1 of 3: 8 characters of reasoning and no answer"),
+        "{stderr2}"
+    );
+    assert!(
+        stderr2.contains("(3 8 characters of reasoning and no answer)"),
+        "{stderr2}"
+    );
+    let _ = std::fs::remove_dir_all(&dir2);
+
+    // Nothing at all.
+    let dir3 = tmpdir("empty-nothing");
+    let mock3 = common::MockProvider::start(vec![
+        common::empty_response(),
+        common::empty_response(),
+        common::empty_response(),
+    ]);
+    let config3 = write_config(&dir3, &mock3.config_json());
+    let out3 = run_cli(&dir3, &config3, &["go"]);
+    let stderr3 = String::from_utf8_lossy(&out3.stderr).into_owned();
+    assert!(!out3.status.success());
+    assert!(stderr3.contains("tinyhand: empty reply 1 of 3: nothing returned"), "{stderr3}");
+    assert!(stderr3.contains("(3 nothing returned)"), "{stderr3}");
+    let _ = std::fs::remove_dir_all(&dir3);
+}
+
+#[test]
+fn mixed_empty_reply_reasons_are_named_in_the_error() {
+    let dir = tmpdir("empty-mixed");
+    let mock = common::MockProvider::start(vec![
+        common::cut_off_empty_response("abc"),
+        common::reasoning_empty_response("hello there"),
+        common::empty_response(),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["max_output_tokens"] = json!(4096);
+    let config = write_config(&dir, &cfg);
+    let out = run_cli(&dir, &config, &["go"]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains("tinyhand: empty reply 1 of 3: cut off at the output limit (4096 tokens) after 3 characters of reasoning"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("tinyhand: empty reply 2 of 3: 11 characters of reasoning and no answer"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the model returned no assistant text or tool calls in 3 consecutive responses (1 cut off at the output limit of 4096 tokens while reasoning, 1 11 characters of reasoning and no answer, 1 nothing returned); no final answer was received"),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn server_errors_are_retried_with_backoff() {
     let dir = tmpdir("retry");
     let mock = common::MockProvider::start_with(vec![

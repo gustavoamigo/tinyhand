@@ -394,19 +394,36 @@ again. The prompt is appended as a user message.
 3. The request goes out (§9). A context overflow is recovered from by
    compacting and retrying once (§10). The prompt size the provider reported
    becomes the baseline for the next estimate (§10).
-4. An empty reply — no text, no tool calls — is retried after 0.2 s. Three
-   consecutive empty replies fail the turn with
-   `the model returned no assistant text or tool calls in 3 consecutive responses; no final answer was received`.
-5. A reply cut off at the output limit keeps only its tool calls whose
+4. An empty reply — no text, no tool calls — is retried after 0.2 s. The
+   request is the same one. Nothing goes into the context. Each retried reply
+   prints one line on stderr: `tinyhand: empty reply <n> of 3: <reason>`.
+   The reason says what the reply carried:
+
+   | The reply | Reason |
+   | --- | --- |
+   | Cut at the output limit | `cut off at the output limit (<max> tokens) after <c> characters of reasoning` |
+   | Reasoning, no answer, no cut | `<c> characters of reasoning and no answer` |
+   | Neither | `nothing returned` |
+
+   `<max>` is the cap the request carries (§9): `max_output_tokens`, or 16384
+   on the anthropic wire. `<c>` counts the characters of `reasoning_content`.
+   The openai wire sends no cap until `max_output_tokens` is set, and the
+   reason then leaves `<max>` out.
+5. Three empty replies in a row fail the turn. The error names the reason of
+   each of the three, grouped by reason:
+   `the model returned no assistant text or tool calls in 3 consecutive responses (3 cut off at the output limit of 32768 tokens while reasoning); no final answer was received`.
+   A reply that is not empty resets the count. Under ACP the error reaches the
+   client as any other turn error; the client is sent nothing new.
+6. A reply cut off at the output limit keeps only its tool calls whose
    arguments parse and validate. The cut is marked `finish_reason: "length"`
    or `stop_reason: "max_tokens"`. After the turn's tool results, the
    cut-off note is appended as a user message and the loop continues:
    `[harness] the model response was cut off: {"reason": "length"}`. A
    cut-off reply with no calls left is only the note, and the loop continues.
-6. The assistant message is appended to the transcript and the context. It
+7. The assistant message is appended to the transcript and the context. It
    carries text, tool calls and `reasoning_content`.
-7. With no tool calls, the turn ends (`end_turn`).
-8. Every tool call is executed (§8) and its result appended. This holds even
+8. With no tool calls, the turn ends (`end_turn`).
+9. Every tool call is executed (§8) and its result appended. This holds even
    when the turn is cancelled mid-way: the remaining calls get a `[cancelled]`
    result, because the APIs reject assistant messages whose tool calls lack
    results. Images asked for with `view_image` ride in a user message right

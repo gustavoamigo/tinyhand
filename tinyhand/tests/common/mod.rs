@@ -264,6 +264,20 @@ pub fn empty_response() -> Value {
     json!({ "choices": [ { "message": { "role": "assistant", "content": null }, "finish_reason": "stop" } ] })
 }
 
+/// Canned empty reply cut off by the output limit, after some reasoning.
+pub fn cut_off_empty_response(reasoning: &str) -> Value {
+    json!({ "choices": [ { "message": {
+        "role": "assistant", "content": null, "reasoning_content": reasoning
+    }, "finish_reason": "length" } ] })
+}
+
+/// Canned empty reply that carries reasoning and no answer.
+pub fn reasoning_empty_response(reasoning: &str) -> Value {
+    json!({ "choices": [ { "message": {
+        "role": "assistant", "content": null, "reasoning_content": reasoning
+    }, "finish_reason": "stop" } ] })
+}
+
 /// Canned ask_user tool-call response.
 pub fn ask_user_response(id: &str, question: &str) -> Value {
     json!({

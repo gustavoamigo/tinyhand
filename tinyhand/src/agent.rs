@@ -92,6 +92,90 @@ pub fn cut_off_note() -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Empty replies
+// ---------------------------------------------------------------------------
+
+/// An assistant reply with no text and no tool calls. Why it is empty is
+/// reported twice: one line on stderr before the retry, and one clause of the
+/// error the turn fails with.
+#[derive(Debug, Clone, PartialEq)]
+struct EmptyReply {
+    /// The reply was cut at the output limit.
+    cut_off: bool,
+    /// The cap the request carried, when the request named one.
+    cap: Option<u64>,
+    /// Characters of reasoning the reply carried.
+    reasoning_chars: usize,
+}
+
+impl EmptyReply {
+    fn of(turn: &ParsedTurn, cap: Option<u64>) -> Self {
+        Self {
+            cut_off: turn.cut_off,
+            cap,
+            reasoning_chars: turn.reasoning.as_deref().map(|r| r.chars().count()).unwrap_or(0),
+        }
+    }
+
+    /// The reason, as it follows `tinyhand: empty reply <n> of 3:`.
+    fn line(&self) -> String {
+        if self.cut_off {
+            match self.cap {
+                Some(max) => format!(
+                    "cut off at the output limit ({max} tokens) after {} characters of reasoning",
+                    self.reasoning_chars
+                ),
+                None => format!(
+                    "cut off at the output limit after {} characters of reasoning",
+                    self.reasoning_chars
+                ),
+            }
+        } else if self.reasoning_chars > 0 {
+            format!("{} characters of reasoning and no answer", self.reasoning_chars)
+        } else {
+            "nothing returned".to_string()
+        }
+    }
+
+    /// The reason as a clause of the error the turn fails with.
+    fn clause(&self) -> String {
+        if self.cut_off {
+            match self.cap {
+                Some(max) => format!("cut off at the output limit of {max} tokens while reasoning"),
+                None => "cut off at the output limit while reasoning".to_string(),
+            }
+        } else if self.reasoning_chars > 0 {
+            format!("{} characters of reasoning and no answer", self.reasoning_chars)
+        } else {
+            "nothing returned".to_string()
+        }
+    }
+}
+
+/// The line tinyhand prints on stderr for an empty reply it retries.
+fn empty_reply_line(n: usize, reply: &EmptyReply) -> String {
+    format!("tinyhand: empty reply {n} of 3: {}", reply.line())
+}
+
+/// The reasons of the empty replies, grouped: equal clauses become one
+/// `<count> <clause>` group, in the order the clauses first appear.
+fn empty_reply_summary(replies: &[EmptyReply]) -> String {
+    let mut groups: Vec<(String, usize)> = Vec::new();
+    for reply in replies {
+        let clause = reply.clause();
+        match groups.iter_mut().find(|(seen, _)| *seen == clause) {
+            Some((_, count)) => *count += 1,
+            None => groups.push((clause, 1)),
+        }
+    }
+    groups
+        .iter()
+        .map(|(clause, count)| format!("{count} {clause}"))
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+
+// ---------------------------------------------------------------------------
 // Context messages (normalized, JSONL on disk)
 // ---------------------------------------------------------------------------
 
@@ -1193,6 +1277,19 @@ fn content_to_openai(content: &Option<Content>) -> Value {
     }
 }
 
+/// The `max_tokens` the anthropic wire sends when the model configures none.
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 16384;
+
+/// The output cap the request carries: `max_tokens` on the openai wire when
+/// the model configures one, and on the anthropic wire the 16384 default the
+/// request sends there. `None` when the openai wire sends no cap at all.
+pub fn request_output_cap(model: &ResolvedModel) -> Option<u64> {
+    match model.wire {
+        Wire::Openai => model.max_output_tokens,
+        Wire::Anthropic => Some(model.max_output_tokens.unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS)),
+    }
+}
+
 /// OpenAI chat-completions request body, as measured: non-streamed,
 /// `reasoning_effort` and `max_tokens` when configured, earlier
 /// `reasoning_content` sent back when the model expects it.
@@ -1367,7 +1464,8 @@ pub fn build_anthropic_request(model: &ResolvedModel, messages: &[Message], tool
     }
     let mut body = json!({
         "model": model.model_id,
-        "max_tokens": model.max_output_tokens.unwrap_or(16384),
+        // The cap `request_output_cap` reports for this wire.
+        "max_tokens": model.max_output_tokens.unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS),
         "messages": msgs,
     });
     if !system.is_empty() {
@@ -2423,7 +2521,8 @@ impl Agent {
             }
         }
 
-        let mut empty_replies = 0usize;
+        // The empty replies in a row, each with the reason it is empty.
+        let mut empty_replies: Vec<EmptyReply> = Vec::new();
         loop {
             if fe.is_cancelled() || self.cancel.load(Ordering::Relaxed) {
                 return Ok(false);
@@ -2469,19 +2568,24 @@ impl Agent {
             }
 
             // An empty reply is retried, without adding anything to context.
+            // Each retried one says on stderr why it is empty.
             if parsed.text.is_none() && parsed.calls.is_empty() {
-                empty_replies += 1;
-                if empty_replies >= 3 {
-                    return Err(
-                        "the model returned no assistant text or tool calls in 3 consecutive responses; \
-                         no final answer was received"
-                            .into(),
-                    );
+                empty_replies.push(EmptyReply::of(&parsed, request_output_cap(&self.model)));
+                if empty_replies.len() >= 3 {
+                    return Err(format!(
+                        "the model returned no assistant text or tool calls in 3 consecutive \
+                         responses ({}); no final answer was received",
+                        empty_reply_summary(&empty_replies)
+                    ));
                 }
+                eprintln!(
+                    "{}",
+                    empty_reply_line(empty_replies.len(), empty_replies.last().unwrap())
+                );
                 std::thread::sleep(std::time::Duration::from_secs_f64(RETRY_DELAY_S));
                 continue;
             }
-            empty_replies = 0;
+            empty_replies.clear();
 
             let mut calls = parsed.calls;
             // A reply cut at the cap: drop any incomplete tool call.
@@ -4036,11 +4140,22 @@ mod tests {
     }
 
     /// Minimal in-process OpenAI-compatible mock for loop-level tests.
+    /// A mock provider that answers every request with the first response, or
+    /// with a plain "done" reply when the list is empty.
     fn mock_provider_url(responses: Vec<Value>) -> String {
+        let first = responses.into_iter().next();
+        mock_provider_steps(vec![first.unwrap_or_else(|| json!({ "choices": [ { "message": { "role": "assistant", "content": "done" } } ] }))])
+    }
+
+    /// A mock provider that answers each request with the next response in
+    /// `steps`; the last one repeats once the list runs out.
+    fn mock_provider_steps(steps: Vec<Value>) -> String {
         use std::io::{BufRead as _, Read, Write as _};
         use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let step = std::sync::Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
@@ -4060,10 +4175,8 @@ mod tests {
                 }
                 let mut body = vec![0u8; len];
                 let _ = reader.read_exact(&mut body);
-                let response = responses
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "choices": [ { "message": { "role": "assistant", "content": "done" } } ] }));
+                let at = step.fetch_add(1, AtomicOrdering::Relaxed).min(steps.len() - 1);
+                let response = steps[at].clone();
                 let body = serde_json::to_vec(&response).unwrap();
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -4126,6 +4239,177 @@ mod tests {
             assert_eq!(tool_msgs[1].content.as_ref().map(|c| c.text()).as_deref(), Some("[cancelled]"));
             let _ = std::fs::remove_dir_all(&dir);
         });
+    }
+
+    // --- Empty replies ---------------------------------------------------
+
+    /// An openai reply with no content: reasoning when given, cut at the
+    /// output limit when asked for.
+    fn empty_openai_reply(reasoning: Option<&str>, cut_off: bool) -> Value {
+        let mut msg = json!({ "role": "assistant", "content": null });
+        if let Some(r) = reasoning {
+            msg["reasoning_content"] = json!(r);
+        }
+        json!({
+            "choices": [ {
+                "message": msg,
+                "finish_reason": if cut_off { "length" } else { "stop" },
+            } ]
+        })
+    }
+
+    fn model_with_cap(max_output_tokens: Option<u64>, url: String) -> ResolvedModel {
+        ResolvedModel {
+            alias: "m".into(),
+            model_id: "mock".into(),
+            wire: Wire::Openai,
+            url,
+            api_key: None,
+            reasoning_effort: None,
+            max_output_tokens,
+            context_window: None,
+            send_reasoning: None,
+        }
+    }
+
+    struct NoopFrontend;
+
+    impl Frontend for NoopFrontend {
+        fn on_text(&mut self, _text: &str) {}
+        fn on_tool_call(&mut self, _call: &ToolCall) {}
+        fn on_tool_result(&mut self, _call: &ToolCall, _output: &str) {}
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    /// One turn against a mock provider that answers with `steps`, in order.
+    /// Returns the turn's result and the session's transcript.
+    fn turn_with_steps(name: &str, steps: Vec<Value>, cap: Option<u64>) -> (Result<bool, String>, Vec<Message>) {
+        with_clean_env(None, |_| {
+            let dir = std::env::temp_dir().join(format!("th-empty-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let url = mock_provider_steps(steps);
+            let session = dir.join("ctx.jsonl");
+            let mut agent = Agent::new(Config::default(), model_with_cap(cap, url), session.clone(), dir.clone());
+            let mut fe = NoopFrontend;
+            let out = agent.run(Some("go"), &mut fe);
+            let msgs = load_context(&session);
+            let _ = std::fs::remove_dir_all(&dir);
+            (out, msgs)
+        })
+    }
+
+    #[test]
+    fn the_stderr_line_names_each_reason() {
+        // Cut at the cap, with reasoning.
+        let cut = EmptyReply::of(
+            &parse_openai_response(&empty_openai_reply(Some(&"t".repeat(120)), true)).unwrap(),
+            Some(32768),
+        );
+        assert_eq!(
+            empty_reply_line(1, &cut),
+            "tinyhand: empty reply 1 of 3: cut off at the output limit (32768 tokens) after 120 characters of reasoning"
+        );
+        // Reasoning, no cut.
+        let reasoning = EmptyReply::of(
+            &parse_openai_response(&empty_openai_reply(Some("thinking"), false)).unwrap(),
+            Some(32768),
+        );
+        assert_eq!(
+            empty_reply_line(2, &reasoning),
+            "tinyhand: empty reply 2 of 3: 8 characters of reasoning and no answer"
+        );
+        // Nothing at all.
+        let nothing = EmptyReply::of(&parse_openai_response(&empty_openai_reply(None, false)).unwrap(), Some(32768));
+        assert_eq!(
+            empty_reply_line(3, &nothing),
+            "tinyhand: empty reply 3 of 3: nothing returned"
+        );
+    }
+
+    #[test]
+    fn the_stderr_line_names_the_cap_the_request_carries() {
+        let mut model = model_with_cap(None, "http://127.0.0.1:1/x".to_string());
+        // The openai wire sends no cap until one is configured.
+        assert_eq!(request_output_cap(&model), None);
+        let cut = EmptyReply::of(
+            &parse_openai_response(&empty_openai_reply(None, true)).unwrap(),
+            request_output_cap(&model),
+        );
+        assert_eq!(
+            empty_reply_line(1, &cut),
+            "tinyhand: empty reply 1 of 3: cut off at the output limit after 0 characters of reasoning"
+        );
+        model.max_output_tokens = Some(4096);
+        assert_eq!(request_output_cap(&model), Some(4096));
+        // The anthropic wire sends 16384 when nothing is configured.
+        model.wire = Wire::Anthropic;
+        model.max_output_tokens = None;
+        assert_eq!(request_output_cap(&model), Some(16384));
+    }
+
+    #[test]
+    fn three_cut_off_replies_fail_naming_the_reason() {
+        let (out, msgs) = turn_with_steps("cut", vec![empty_openai_reply(Some("thinking"), true)], Some(32768));
+        assert_eq!(
+            out.unwrap_err(),
+            "the model returned no assistant text or tool calls in 3 consecutive responses \
+             (3 cut off at the output limit of 32768 tokens while reasoning); \
+             no final answer was received"
+        );
+        // The retries added nothing to the context.
+        assert!(msgs.iter().all(|m| m.role == "system" || m.role == "user"), "{msgs:?}");
+    }
+
+    #[test]
+    fn three_reasoning_only_replies_fail_naming_the_reason() {
+        let (out, _) = turn_with_steps("reasoning", vec![empty_openai_reply(Some("thinking"), false)], Some(32768));
+        assert_eq!(
+            out.unwrap_err(),
+            "the model returned no assistant text or tool calls in 3 consecutive responses \
+             (3 8 characters of reasoning and no answer); no final answer was received"
+        );
+    }
+
+    #[test]
+    fn three_empty_replies_fail_naming_nothing_returned() {
+        let (out, _) = turn_with_steps("nothing", vec![empty_openai_reply(None, false)], None);
+        assert_eq!(
+            out.unwrap_err(),
+            "the model returned no assistant text or tool calls in 3 consecutive responses \
+             (3 nothing returned); no final answer was received"
+        );
+    }
+
+    #[test]
+    fn mixed_empty_reply_reasons_go_into_the_error() {
+        let steps = vec![
+            empty_openai_reply(Some("abc"), true),
+            empty_openai_reply(Some("hello there"), false),
+            empty_openai_reply(None, false),
+        ];
+        let (out, _) = turn_with_steps("mixed", steps, Some(4096));
+        assert_eq!(
+            out.unwrap_err(),
+            "the model returned no assistant text or tool calls in 3 consecutive responses \
+             (1 cut off at the output limit of 4096 tokens while reasoning, \
+             1 11 characters of reasoning and no answer, 1 nothing returned); \
+             no final answer was received"
+        );
+    }
+
+    #[test]
+    fn a_reply_with_text_resets_the_empty_count() {
+        let steps = vec![
+            empty_openai_reply(None, false),
+            empty_openai_reply(None, false),
+            json!({ "choices": [ { "message": { "role": "assistant", "content": "done" } } ] }),
+        ];
+        let (out, msgs) = turn_with_steps("reset", steps, None);
+        assert_eq!(out.unwrap(), true);
+        let texts: Vec<String> = msgs.iter().filter(|m| m.role == "assistant").map(|m| m.text()).collect();
+        assert_eq!(texts, vec!["done".to_string()]);
     }
 
     struct CancelAfterFirstTool {
