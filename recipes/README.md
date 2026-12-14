@@ -20,8 +20,6 @@ Every recipe needs tinyhand built and a model configured.
    cargo install --git https://github.com/gustavoamigo/tinyhand tinyhand
    ```
 
-   Add `--features sandbox` for the sandbox recipe.
-
 2. Configure a model in `~/.config/tinyhand/config.json`. This is your
    private config: it holds your providers, models and keys, and every recipe
    layers on it. For example, one hosted and one local model:

@@ -2582,7 +2582,7 @@ impl Agent {
                 }
                 let sandbox_requested =
                     std::env::var("TINYHAND_SANDBOX").map(|v| v == "1").unwrap_or(false);
-                #[cfg(not(feature = "sandbox"))]
+                #[cfg(not(sandbox_available))]
                 if sandbox_requested {
                     return "[exit code 126]\nTINYHAND_SANDBOX=1 is set but this tinyhand \
                             binary was built without the 'sandbox' feature; refusing to run \
@@ -2590,9 +2590,9 @@ impl Agent {
                             TINYHAND_SANDBOX."
                         .into();
                 }
-                #[cfg(feature = "sandbox")]
+                #[cfg(sandbox_available)]
                 let sandboxed = sandbox_requested;
-                #[cfg(not(feature = "sandbox"))]
+                #[cfg(not(sandbox_available))]
                 let sandboxed = false;
                 self.bash_calls += 1;
                 let sdir = session_dir(&self.session_path);

@@ -11,7 +11,7 @@ A Rust workspace: `tinyhand/` is the agent (synchronous, ureq) and `mcp-cli/` th
 
 ## Working
 
-- Run `cargo test`, `cargo test --features sandbox` and `cargo test -p mcp-cli`; test builds stay free of warnings. Tests never use the network or the real home folder (use a temporary HOME).
+- Run `cargo test`, `cargo test --no-default-features` and `cargo test -p mcp-cli`; test builds stay free of warnings. Tests never use the network or the real home folder (use a temporary HOME).
 - Commit with the repository's configured git identity: never set one, never pass `-c user.*` or `--author`. Never push.
 
 ## Benchmarks

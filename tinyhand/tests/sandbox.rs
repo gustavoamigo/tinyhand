@@ -1,11 +1,12 @@
-//! Sandboxing tests. The enforcement assertions only run when built with
-//! `--features sandbox` (Landlock on Linux, Seatbelt on macOS).
+//! Sandboxing tests. The enforcement assertions only run when the sandbox
+//! is built in, the default on Linux and macOS (Landlock on Linux, Seatbelt
+//! on macOS).
 
 mod common;
 
 use std::process::Command;
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 use common::bash_response;
 use common::{text_response, write_config};
 
@@ -20,7 +21,7 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_enforces_filesystem_policy() {
     let dir = tmpdir("policy");
@@ -56,7 +57,7 @@ fn exec_sandbox_enforces_filesystem_policy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_blocks_network_when_tinyhand_net_zero() {
     let dir = tmpdir("net");
@@ -76,7 +77,7 @@ fn exec_sandbox_blocks_network_when_tinyhand_net_zero() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn agent_strips_api_keys_and_sandboxes_bash() {
     let dir = tmpdir("agent");
@@ -111,7 +112,7 @@ fn agent_strips_api_keys_and_sandboxes_bash() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(not(feature = "sandbox"))]
+#[cfg(not(sandbox_available))]
 #[test]
 fn sandbox_request_is_refused_without_the_feature() {
     // TINYHAND_SANDBOX=1 on a build without the sandbox feature must refuse
@@ -142,7 +143,7 @@ fn sandbox_request_is_refused_without_the_feature() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(not(feature = "sandbox"))]
+#[cfg(not(sandbox_available))]
 #[test]
 fn exec_without_sandbox_feature_just_runs() {
     let dir = tmpdir("plain");
@@ -155,7 +156,7 @@ fn exec_without_sandbox_feature_just_runs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 fn dirs_home() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
@@ -167,7 +168,7 @@ fn dirs_home() -> std::path::PathBuf {
 /// A HOME the sandbox denies: outside the granted `/tmp`, so no `~/.gitconfig`,
 /// credentials or keys are reachable. `/var/tmp` is world-writable and is not
 /// a granted path, so the sandbox blocks it.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 fn denied_home(tag: &str) -> std::path::PathBuf {
     let home = std::path::Path::new("/var/tmp")
         .join(format!("th-sbx-home-{tag}-{}", std::process::id()));
@@ -178,7 +179,7 @@ fn denied_home(tag: &str) -> std::path::PathBuf {
 
 /// Run a git setup command outside the sandbox, with a temporary HOME and an
 /// identity from the environment (the sandbox denies `~/.gitconfig`).
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 fn run_git(dir: &std::path::Path, home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new("git")
         .args(args)
@@ -192,7 +193,7 @@ fn run_git(dir: &std::path::Path, home: &std::path::Path, args: &[&str]) -> std:
         .unwrap()
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_grants_device_files() {
     let dir = tmpdir("dev");
@@ -220,7 +221,7 @@ fn exec_sandbox_grants_device_files() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_grants_the_git_repo_from_a_subfolder() {
     let dir = tmpdir("gitrepo");
@@ -257,7 +258,7 @@ fn exec_sandbox_grants_the_git_repo_from_a_subfolder() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_grants_a_git_worktree() {
     let dir = tmpdir("gitwt");
@@ -294,7 +295,7 @@ fn exec_sandbox_grants_a_git_worktree() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_home_stays_unreadable() {
     let dir = tmpdir("homeread");
@@ -318,7 +319,7 @@ fn exec_sandbox_home_stays_unreadable() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_write_outside_the_granted_folders_fails() {
     let dir = tmpdir("outside");
@@ -365,7 +366,7 @@ fn exec_sandbox_write_outside_the_granted_folders_fails() {
 /// `~/.config/git/attributes`. The sandbox denies the home, so all four are
 /// present but unreadable — the case that made git fail before the private
 /// home existed.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 fn denied_home_with_git_files(tag: &str) -> std::path::PathBuf {
     let home = denied_home(tag);
     std::fs::write(
@@ -389,7 +390,7 @@ fn denied_home_with_git_files(tag: &str) -> std::path::PathBuf {
 /// `<session dir>/home` is reachable only through the sandbox's explicit
 /// read-write grant. The private home is created here; the test writes into
 /// it before the sandboxed command runs.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 fn private_session(tag: &str) -> std::path::PathBuf {
     let sdir = std::path::Path::new("/var/tmp")
         .join(format!("th-sbx-sess-{tag}-{}", std::process::id()));
@@ -398,7 +399,7 @@ fn private_session(tag: &str) -> std::path::PathBuf {
     sdir
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_private_home_git_from_a_subfolder() {
     let dir = tmpdir("phgit");
@@ -443,7 +444,7 @@ fn exec_sandbox_private_home_git_from_a_subfolder() {
     let _ = std::fs::remove_dir_all(&sdir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_private_home_git_in_a_worktree() {
     let dir = tmpdir("phgitwt");
@@ -487,7 +488,7 @@ fn exec_sandbox_private_home_git_in_a_worktree() {
     let _ = std::fs::remove_dir_all(&sdir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_echoes_the_private_home() {
     let dir = tmpdir("phhome");
@@ -508,7 +509,7 @@ fn exec_sandbox_echoes_the_private_home() {
     let _ = std::fs::remove_dir_all(&sdir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_write_to_home_lands_in_the_private_home() {
     let dir = tmpdir("phwrite");
@@ -532,7 +533,7 @@ fn exec_sandbox_write_to_home_lands_in_the_private_home() {
     let _ = std::fs::remove_dir_all(&sdir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_real_home_stays_unreadable() {
     let dir = tmpdir("phread");
@@ -561,7 +562,7 @@ fn exec_sandbox_real_home_stays_unreadable() {
     let _ = std::fs::remove_dir_all(&sdir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn exec_sandbox_session_env_home_wins() {
     let dir = tmpdir("phenv");
@@ -585,7 +586,7 @@ fn exec_sandbox_session_env_home_wins() {
     let _ = std::fs::remove_dir_all(&sdir);
 }
 
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 #[test]
 fn unsandboxed_commands_keep_the_real_home() {
     let dir = tmpdir("unsbx");

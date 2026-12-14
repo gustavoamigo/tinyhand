@@ -10,8 +10,8 @@ reference is [SPEC.md](SPEC.md); this README is the user's start.
   + `std::thread` — no async runtime.
 * **ACP frontend** (`tinyhand --acp`): Agent Client Protocol v1 over
   stdin/stdout; verified end-to-end with T3 Code 0.1.13, Zed untested.
-* **Embedded sandbox** (`--features sandbox`): kernel-enforced Landlock /
-  Seatbelt via `nono`.
+* **Embedded sandbox** (built in on Linux and macOS): kernel-enforced
+  Landlock / Seatbelt via `nono`.
 * **Companion CLI** (`mcp-cli/`): on-demand MCP discovery and invocation,
   the zero-upfront-token-tax counterpart to the tool schema.
 
@@ -20,17 +20,16 @@ reference is [SPEC.md](SPEC.md); this README is the user's start.
 Install from GitHub with a Rust toolchain; the binaries go to `~/.cargo/bin`:
 
 ```bash
-cargo install --git https://github.com/gustavoamigo/tinyhand tinyhand                     # tinyhand
-cargo install --git https://github.com/gustavoamigo/tinyhand tinyhand --features sandbox  # with the sandbox
-cargo install --git https://github.com/gustavoamigo/tinyhand mcp-cli                      # the companion MCP CLI
+cargo install --git https://github.com/gustavoamigo/tinyhand tinyhand  # tinyhand
+cargo install --git https://github.com/gustavoamigo/tinyhand mcp-cli   # the companion MCP CLI
 ```
 
 Or build from a clone:
 
 ```bash
-cargo build --release                      # tinyhand only (default member)
-cargo build --release --features sandbox   # with the embedded nono sandbox
-cargo build --release -p mcp-cli           # the companion MCP CLI
+cargo build --release                       # tinyhand only (default member)
+cargo build --release --no-default-features # tinyhand without the embedded sandbox
+cargo build --release -p mcp-cli            # the companion MCP CLI
 ```
 
 Binaries land in `target/release/`. The binary is ~2.7 MB on x86_64 Linux.
@@ -49,7 +48,7 @@ podman run --rm -v "$PWD":/src:Z -v "$HOME/.cargo/registry":/usr/local/cargo/reg
 The host musl route (`rustup target add x86_64-unknown-linux-musl` plus a
 musl C compiler) is an untested alternative.
 
-Tests: `cargo test`, `cargo test --features sandbox`, `cargo test -p mcp-cli`.
+Tests: `cargo test`, `cargo test --no-default-features`, `cargo test -p mcp-cli`.
 The e2e tests in `tinyhand/tests/e2e_local.rs` need the local model server
 at `127.0.0.1:8094` and skip themselves when it is unreachable.
 

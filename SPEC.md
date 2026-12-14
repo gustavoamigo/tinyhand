@@ -40,7 +40,7 @@ companion. Here is the layout.
 tinyhand/
 ├── Cargo.toml                  # virtual workspace (resolver = "3")
 ├── tinyhand/
-│   ├── Cargo.toml              # core harness: serde_json, ureq (optional: nono)
+│   ├── Cargo.toml              # core harness: serde_json, ureq; nono (sandbox feature)
 │   ├── prompts/                # every model-visible text (§5)
 │   │   ├── system.md           # the system prompt
 │   │   ├── environment.md      # first-user-message template
@@ -54,7 +54,7 @@ tinyhand/
 │       ├── agent.rs            # agent loop, wire adapters, compaction,
 │       │                       # bash, sessions, session-start script
 │       ├── acp.rs              # ACP v1 JSON-RPC 2.0 stdio frontend
-│       └── sandbox.rs          # --features sandbox: nono capability setup
+│       └── sandbox.rs          # nono capability setup; built in on Linux and macOS
 └── mcp-cli/
     ├── Cargo.toml              # rmcp (client-only), tokio, serde_json
     └── src/main.rs             # list/info/grep/call + lazy daemon
@@ -83,9 +83,9 @@ panic = "abort"
 ### Builds
 
 ```bash
-cargo build --release                      # tinyhand only (default member)
-cargo build --release --features sandbox   # with the embedded nono sandbox
-cargo build --release -p mcp-cli           # the companion MCP CLI
+cargo build --release                       # tinyhand only (default member)
+cargo build --release --no-default-features # tinyhand without the embedded sandbox
+cargo build --release -p mcp-cli            # the companion MCP CLI
 ```
 
 Binaries land in `target/release/`. The default gnu build is ~2.7 MB on
@@ -798,8 +798,9 @@ tokens. Run tinyhand privately, in an environment you control.
 
 ## 14. Sandbox
 
-Optional: build with `--features sandbox`, then set `TINYHAND_SANDBOX=1`.
-It uses the nono crate (0.83.0): Landlock on Linux, Seatbelt on macOS.
+The sandbox is built in by default on Linux and macOS, and stays off until
+you set `TINYHAND_SANDBOX=1`. It uses the nono crate (0.83.0): Landlock on
+Linux, Seatbelt on macOS.
 
 Only the model's commands are sandboxed. tinyhand itself is not: it needs
 the API keys and the network to reach the model.

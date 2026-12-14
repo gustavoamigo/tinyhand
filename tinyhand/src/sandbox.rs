@@ -1,4 +1,4 @@
-//! Optional embedded sandboxing (`--features sandbox`) via `nono`.
+//! Embedded sandboxing via `nono`, built in by default on Linux and macOS.
 //!
 //! The parent `tinyhand` process stays unsandboxed (it needs API
 //! credentials and LLM network access). Sandboxed bash commands run in a
@@ -6,7 +6,7 @@
 //! capability set irreversibly, then replaces itself with `bash -c`.
 
 use std::path::Path;
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 use std::path::PathBuf;
 
 /// Paths granted read-only access (OS runtime/toolchain).
@@ -21,13 +21,13 @@ pub const READONLY_PATHS: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/etc", "
 /// `/dev/null`, and `/dev/zero`, `/dev/full` and `/dev/tty` belong to the same
 /// set. Each is granted read-write only when it exists; the rest of `/dev`
 /// stays read-only. Linux and macOS alike.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 const READWRITE_DEVICES: &[&str] = &["/dev/null", "/dev/zero", "/dev/full", "/dev/tty"];
 
 /// The work-tree root of the git repository containing `cwd`, if any: the
 /// closest ancestor directory (cwd itself included) that holds a `.git` entry.
 /// `None` outside a repository.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 fn git_work_tree(cwd: &Path) -> Option<PathBuf> {
     let mut dir = cwd.to_path_buf();
     loop {
@@ -41,7 +41,7 @@ fn git_work_tree(cwd: &Path) -> Option<PathBuf> {
 }
 
 /// Resolve `p` against `base`; an absolute `p` passes through.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 fn resolve_against(base: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
@@ -55,7 +55,7 @@ fn resolve_against(base: &Path, p: &Path) -> PathBuf {
 /// the common directory it names. The `gitdir:` path resolves against the work
 /// tree; `commondir` resolves against the git directory. Empty for a normal
 /// repository (`.git` a directory) or an unreadable `.git`.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 fn git_meta_dirs(work_tree: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(text) = std::fs::read_to_string(work_tree.join(".git")) else {
@@ -83,7 +83,7 @@ fn git_meta_dirs(work_tree: &Path) -> Vec<PathBuf> {
 /// * Denied by default: everything else, including `$HOME` dotfiles
 ///   (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/tinyhand/`, shell rc files).
 /// * Network: blocked when `TINYHAND_NET=0`.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 pub fn build_capabilities(cwd: &Path, private_home: Option<&Path>) -> nono::Result<nono::CapabilitySet> {
     use nono::{AccessMode, CapabilitySet};
 
@@ -148,7 +148,7 @@ pub fn build_capabilities(cwd: &Path, private_home: Option<&Path>) -> nono::Resu
 /// `XDG_CACHE_HOME` and `XDG_DATA_HOME` point into it. The session's
 /// `session.env` is applied after those, so a session-start script can
 /// override any of them. The real home folder stays denied.
-#[cfg(feature = "sandbox")]
+#[cfg(sandbox_available)]
 pub fn run_exec(cwd: &Path, session_dir: Option<&Path>, command: &str) -> ! {
     let private_home = session_dir.map(|d| d.join("home"));
     if let Some(home) = &private_home {
@@ -193,7 +193,7 @@ pub fn run_exec(cwd: &Path, session_dir: Option<&Path>, command: &str) -> ! {
 
 /// Fallback when built without the sandbox feature: just run the command.
 /// No private home: unsandboxed commands keep the real home folder.
-#[cfg(not(feature = "sandbox"))]
+#[cfg(not(sandbox_available))]
 pub fn run_exec(cwd: &Path, _session_dir: Option<&Path>, command: &str) -> ! {
     exec_shell(cwd, command)
 }
@@ -216,7 +216,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(feature = "sandbox")]
+    #[cfg(sandbox_available)]
     fn capability_set_covers_cwd_tmp_and_readonly_paths() {
         let dir = std::env::temp_dir();
         let caps = build_capabilities(&dir, None).unwrap();
@@ -235,7 +235,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "sandbox")]
+    #[cfg(sandbox_available)]
     fn git_work_tree_finds_the_nearest_repository_root() {
         let dir = std::env::temp_dir().join(format!("th-sbx-gwt-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "sandbox")]
+    #[cfg(sandbox_available)]
     fn git_meta_dirs_reads_gitdir_and_commondir() {
         let dir = std::env::temp_dir().join(format!("th-sbx-gmd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
