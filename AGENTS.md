@@ -13,3 +13,11 @@ A Rust workspace: `tinyhand/` is the agent (synchronous, ureq) and `mcp-cli/` th
 
 - Run `cargo test`, `cargo test --features sandbox` and `cargo test -p mcp-cli`; test builds stay free of warnings. Tests never use the network or the real home folder (use a temporary HOME).
 - Commit with the repository's configured git identity: never set one, never pass `-c user.*` or `--author`. Never push.
+
+## Benchmarks
+
+A benchmark checks tinyhand; it is not a target. Its purpose is to find faults in the harness, not to raise a score.
+
+- Trace every failure to its cause before changing anything. A fault in the model's own solution is not patched in tinyhand: no prompt text, special case or check to band-aid it. Only a harness fault (a tool, a request, compaction, the sandbox, a crash) is fixed, and the fix must make sense outside the benchmark. The one exception is the bar the system prompt sets for every task, such as the accuracy expected and what "done" means: it may change, in general terms that fit any task, never naming a task, a domain or a specific mistake.
+- Never change the core to win one benchmark or task. Benchmark-specific plumbing, such as where a task expects its output, goes in a recipe.
+- A gain counts only when it holds on tasks the change was never tuned on, on a second benchmark, and beyond noise: one task in a few dozen trials is noise.
