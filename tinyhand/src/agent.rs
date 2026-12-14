@@ -287,6 +287,10 @@ pub struct ParsedTurn {
     /// `cache_creation_input_tokens` + `cache_read_input_tokens`). `None`
     /// when the provider sent no usage.
     pub prompt_tokens: Option<u64>,
+    /// The completion the provider reported for the request, in tokens
+    /// (openai: `usage.completion_tokens`; anthropic: `usage.output_tokens`).
+    /// `None` when the provider sent no usage.
+    pub completion_tokens: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1383,6 +1387,7 @@ pub fn parse_openai_response(v: &Value) -> Result<ParsedTurn, String> {
         calls,
         cut_off: choice["finish_reason"].as_str() == Some("length"),
         prompt_tokens: v["usage"]["prompt_tokens"].as_u64(),
+        completion_tokens: v["usage"]["completion_tokens"].as_u64(),
     })
 }
 
@@ -1534,6 +1539,7 @@ pub fn parse_anthropic_response(v: &Value) -> Result<ParsedTurn, String> {
         calls,
         cut_off: v["stop_reason"].as_str() == Some("max_tokens"),
         prompt_tokens,
+        completion_tokens: v["usage"]["output_tokens"].as_u64(),
     })
 }
 
@@ -2259,12 +2265,13 @@ fn is_context_overflow(body: &str) -> bool {
 /// A known session command: its name — the first word that makes a line a
 /// command — the description and input hint `available_commands_update`
 /// reports, and the handler that reads and writes the session's settings
-/// and returns the reply.
+/// and returns the reply. The handler gets the frontend when the caller
+/// has one: `/compact` reports the new context size through it.
 struct SessionCommand {
     name: &'static str,
     description: &'static str,
     hint: &'static str,
-    run: fn(&mut Agent, &mut SessionSettings, &[String]) -> String,
+    run: fn(&mut Agent, &mut SessionSettings, &[String], Option<&mut dyn Frontend>) -> String,
 }
 
 /// Every known session command, in the order `available_commands_update`
@@ -2289,6 +2296,12 @@ const COMMANDS: &[SessionCommand] = &[
         hint: "[on | off | <n>% | <tokens>]",
         run: autocompact_command,
     },
+    SessionCommand {
+        name: "/usage",
+        description: "Show the context size and the session's token and request counts",
+        hint: "",
+        run: usage_command,
+    },
 ];
 
 /// The ACP `available_commands_update` entries: every known command with
@@ -2298,11 +2311,15 @@ pub fn available_commands() -> Vec<Value> {
     COMMANDS
         .iter()
         .map(|c| {
-            json!({
+            let mut entry = json!({
                 "name": c.name.trim_start_matches('/'),
                 "description": c.description,
-                "input": { "hint": c.hint },
-            })
+            });
+            // A command that takes no argument carries no input hint.
+            if !c.hint.is_empty() {
+                entry["input"] = json!({ "hint": c.hint });
+            }
+            entry
         })
         .collect()
 }
@@ -2322,11 +2339,18 @@ pub fn parse_command(line: &str) -> Option<(&'static str, Vec<String>)> {
 /// return its reply, or `None` when the line is not a command. The reply
 /// reaches the user only: it is never added to the transcript and never
 /// sent to the model. The frontend applies whatever the command changed in
-/// `settings` to the session's next request.
-pub fn run_command(agent: &mut Agent, settings: &mut SessionSettings, line: &str) -> Option<String> {
+/// `settings` to the session's next request. `fe` is the frontend the
+/// command may report through — `/compact` sends the new context size —
+/// `None` when the caller has none.
+pub fn run_command(
+    agent: &mut Agent,
+    settings: &mut SessionSettings,
+    line: &str,
+    fe: Option<&mut dyn Frontend>,
+) -> Option<String> {
     let (name, args) = parse_command(line)?;
     let command = COMMANDS.iter().find(|c| c.name == name)?;
-    Some((command.run)(agent, settings, &args))
+    Some((command.run)(agent, settings, &args, fe))
 }
 
 /// A session's settings the session commands read and write: the model,
@@ -2482,7 +2506,7 @@ pub fn effort_values(configured: Option<&str>) -> Vec<String> {
 /// to the new model's configured value; with an effort value, the effort
 /// alone. An unknown alias or a value the model does not take is refused
 /// with the valid ones; unknown arguments get the usage line.
-fn model_command(agent: &mut Agent, settings: &mut SessionSettings, args: &[String]) -> String {
+fn model_command(agent: &mut Agent, settings: &mut SessionSettings, args: &[String], _fe: Option<&mut dyn Frontend>) -> String {
     let config = &agent.config;
     let efforts = settings
         .configured_effort()
@@ -2568,10 +2592,16 @@ fn alias_list(config: &Config) -> String {
 /// same compaction automatic compaction runs (§10). The text after the
 /// command is the summary's focus: the main summary request carries it.
 /// The reply names the size before and after, or why nothing changed.
-fn compact_command(agent: &mut Agent, _settings: &mut SessionSettings, args: &[String]) -> String {
+fn compact_command(agent: &mut Agent, _settings: &mut SessionSettings, args: &[String], fe: Option<&mut dyn Frontend>) -> String {
     let focus = if args.is_empty() { None } else { Some(args.join(" ")) };
     match agent.compact_now(focus.as_deref()) {
-        Ok((before, after)) => format!("compacted: {before} -> {after} tokens"),
+        Ok((before, after)) => {
+            // The frontend sees the new context size right away.
+            if let Some(fe) = fe {
+                agent.report_usage(fe, after);
+            }
+            format!("compacted: {before} -> {after} tokens")
+        }
         Err(CompactFailure::NoCutPoint) => "nothing changed: no valid cut point".to_string(),
         Err(CompactFailure::NotSmaller) => "nothing changed: the summary would not be smaller".to_string(),
         Err(CompactFailure::Request(e)) => format!("nothing changed: {e}"),
@@ -2584,7 +2614,7 @@ fn compact_command(agent: &mut Agent, _settings: &mut SessionSettings, args: &[S
 /// threshold_tokens, both turning it on. The override is in memory only: a
 /// resume follows the config again. Invalid values are refused with the
 /// valid forms.
-fn autocompact_command(agent: &mut Agent, settings: &mut SessionSettings, args: &[String]) -> String {
+fn autocompact_command(agent: &mut Agent, settings: &mut SessionSettings, args: &[String], _fe: Option<&mut dyn Frontend>) -> String {
     match args.len() {
         0 => autocompact_status(agent, settings),
         1 => {
@@ -2675,6 +2705,63 @@ fn autocompact_status(agent: &Agent, settings: &SessionSettings) -> String {
     lines.join("\n")
 }
 
+/// `/usage`: the context now — its measured size, the model's context
+/// window and the compaction limit — the session's token and request
+/// counts, and the model. The counts are in memory only: they cover this
+/// process alone, and a resumed session starts again from zero. tinyhand
+/// keeps no prices, so there is no cost.
+fn usage_command(
+    agent: &mut Agent,
+    settings: &mut SessionSettings,
+    args: &[String],
+    _fe: Option<&mut dyn Frontend>,
+) -> String {
+    if !args.is_empty() {
+        return "usage: /usage".to_string();
+    }
+    let messages = load_context(&agent.session_path);
+    let used = agent.context_estimate(&messages);
+    let comp = agent.config.compaction.as_ref();
+    let over = agent.auto_compact.as_ref();
+    let reserve = comp.and_then(|c| c.reserve_tokens).unwrap_or(16384);
+    let ratio = over
+        .and_then(|o| o.ratio)
+        .or_else(|| comp.and_then(|c| c.threshold_ratio))
+        .unwrap_or(0.85);
+    let threshold = over
+        .and_then(|o| o.threshold)
+        .or_else(|| comp.and_then(|c| c.threshold_tokens));
+    let limit = Agent::compaction_limit(agent.model.context_window, reserve, ratio, threshold);
+    let usage = agent.usage;
+    let model = match agent.config.models.get(settings.alias()) {
+        Some(def) => format!("{} ({})", settings.alias(), def.id),
+        None => "(none)".to_string(),
+    };
+    let lines = vec![
+        format!(
+            "context: {} / {} tokens",
+            used,
+            agent
+                .model
+                .context_window
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+        ),
+        match limit {
+            Some(limit) => format!("compaction limit: {limit} tokens"),
+            None => "compaction limit: none".to_string(),
+        },
+        format!(
+            "requests: {} ({} input tokens, {} output tokens, {} without usage)",
+            usage.requests, usage.input_tokens, usage.output_tokens, usage.without_usage
+        ),
+        format!("compactions: {}", usage.compactions),
+        format!("model: {model}"),
+        "counts are in memory: they cover this process only; a resume starts from zero".to_string(),
+    ];
+    lines.join("\n")
+}
+
 // ---------------------------------------------------------------------------
 // The agent loop
 // ---------------------------------------------------------------------------
@@ -2689,6 +2776,11 @@ pub trait Frontend {
     fn ask_user(&mut self, _question: &str) -> Option<String> {
         None
     }
+    /// The measured context size with the model's context window, after a
+    /// model request that reported usage and after every compaction. The
+    /// agent reports only when the model has a context window. ACP turns
+    /// it into a `usage_update` notification; other frontends ignore it.
+    fn on_usage(&mut self, _used: u64, _size: u64) {}
 }
 
 /// The automatic-compaction override `/autocompact` sets for one session,
@@ -2700,6 +2792,27 @@ pub struct AutoCompact {
     pub enabled: bool,
     pub ratio: Option<f64>,
     pub threshold: Option<u64>,
+}
+
+/// The session's token and request counts, in memory only: a resumed
+/// session starts again from zero. Every model request is counted,
+/// compaction summary requests included; a response without usage counts
+/// as a request with unknown tokens. `/usage` replies with them, and the
+/// ACP frontend carries them across a session's prompts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct UsageTotals {
+    /// Input tokens the providers reported: openai `usage.prompt_tokens`,
+    /// anthropic `usage.input_tokens` + cache creation + cache read.
+    pub input_tokens: u64,
+    /// Output tokens the providers reported: openai
+    /// `usage.completion_tokens`, anthropic `usage.output_tokens`.
+    pub output_tokens: u64,
+    /// Model requests answered, compaction summary requests included.
+    pub requests: u64,
+    /// Compactions that rewrote the context.
+    pub compactions: u64,
+    /// Requests whose response carried no usage at all.
+    pub without_usage: u64,
 }
 
 pub struct Agent {
@@ -2728,6 +2841,10 @@ pub struct Agent {
     /// provider that reports none) and right after a compaction, until the
     /// next response.
     last_usage: Option<(u64, usize)>,
+    /// The session's token and request counts, in memory only. The CLI
+    /// keeps them on its one agent; the ACP frontend carries them across
+    /// a session's prompts and commands.
+    pub usage: UsageTotals,
     /// The session's `/autocompact` override, in memory only; `None`
     /// follows the config (`compaction.enabled`, `threshold_ratio`,
     /// `threshold_tokens`).
@@ -2751,6 +2868,7 @@ impl Agent {
             session_start_text: None,
             session_env: Vec::new(),
             last_usage: None,
+            usage: UsageTotals::default(),
             auto_compact: None,
             cancel: Arc::new(AtomicBool::new(false)),
             child_slot: Arc::new(Mutex::new(None)),
@@ -2900,9 +3018,35 @@ impl Agent {
         Ok(v)
     }
 
+    /// Count one answered model request in the session's usage totals:
+    /// the tokens it reported, or that it carried none. Compaction summary
+    /// requests are counted like any other.
+    fn record_usage(&mut self, parsed: &ParsedTurn) {
+        self.usage.requests += 1;
+        if let Some(tokens) = parsed.prompt_tokens {
+            self.usage.input_tokens += tokens;
+        }
+        if let Some(tokens) = parsed.completion_tokens {
+            self.usage.output_tokens += tokens;
+        }
+        if parsed.prompt_tokens.is_none() && parsed.completion_tokens.is_none() {
+            self.usage.without_usage += 1;
+        }
+    }
+
+    /// Report a measured context size to the frontend — ACP turns it into
+    /// a `usage_update` — when the model has a context window to report it
+    /// against; without a window there is nothing to measure it.
+    fn report_usage(&self, fe: &mut dyn Frontend, used: u64) {
+        if let Some(window) = self.model.context_window {
+            fe.on_usage(used, window);
+        }
+    }
+
     /// One LLM round-trip with Freehand's retry policy: 4 retries on
-    /// connection errors, 429 and 5xx, with backoff.
-    fn request_turn(&self, messages: &[Message]) -> Result<ParsedTurn, RequestFailure> {
+    /// connection errors, 429 and 5xx, with backoff. The answered request
+    /// is counted in the session's usage totals.
+    fn request_turn(&mut self, messages: &[Message]) -> Result<ParsedTurn, RequestFailure> {
         let tools = self.tools();
         let (body, parse): (Value, fn(&Value) -> Result<ParsedTurn, String>) = match self.model.wire {
             Wire::Openai => (
@@ -2914,7 +3058,11 @@ impl Agent {
         let mut attempt = 0u32;
         loop {
             match self.send_once(&body) {
-                Ok(v) => return parse(&v).map_err(|e| RequestFailure { message: e, overflow: false }),
+                Ok(v) => {
+                    let parsed = parse(&v).map_err(|e| RequestFailure { message: e, overflow: false })?;
+                    self.record_usage(&parsed);
+                    return Ok(parsed);
+                }
                 Err(f) => {
                     if !f.retryable || attempt >= REQUEST_MAX_RETRIES {
                         return Err(RequestFailure { message: f.message, overflow: f.overflow });
@@ -3000,6 +3148,8 @@ impl Agent {
                 // The replaced context has no usage baseline until the
                 // next response reports one.
                 self.last_usage = None;
+                // The frontend sees the new context size right away.
+                self.report_usage(fe, self.context_estimate(&messages));
             }
             // A context overflow is the one model failure recovered from:
             // compact regardless of the threshold and retry the request
@@ -3012,6 +3162,7 @@ impl Agent {
                         Ok(replaced) => {
                             messages = replaced;
                             self.last_usage = None;
+                            self.report_usage(fe, self.context_estimate(&messages));
                             match self.request_turn(&messages) {
                                 Ok(parsed) => parsed,
                                 // The retry overflows again: the original
@@ -3029,9 +3180,10 @@ impl Agent {
             };
             // The reported prompt size covers exactly the messages sent;
             // the next request is estimated from it plus what is added
-            // since.
+            // since. The frontend sees the measured size right away.
             if let Some(tokens) = parsed.prompt_tokens {
                 self.last_usage = Some((tokens, messages.len()));
+                self.report_usage(fe, tokens);
             }
 
             // An empty reply is retried, without adding anything to context.
@@ -3281,7 +3433,7 @@ impl Agent {
     /// Automatic compaction, when enabled and over the threshold. Returns
     /// the replacement message list (system + summary + kept), or None when
     /// compaction is off, not due, or could not produce a smaller context.
-    fn maybe_compact(&self, messages: &[Message]) -> Option<Vec<Message>> {
+    fn maybe_compact(&mut self, messages: &[Message]) -> Option<Vec<Message>> {
         if !self.compaction_enabled() {
             return None;
         }
@@ -3305,8 +3457,9 @@ impl Agent {
     /// `focus` is the user's `/compact <text>`: the main summary request
     /// carries it, the split request does not. The error says why nothing
     /// changed: a failed summary request (which is not retried, an overflow
-    /// included) or a result that would not be smaller.
-    fn compact_messages(&self, messages: &[Message], focus: Option<&str>) -> Result<Vec<Message>, CompactFailure> {
+    /// included) or a result that would not be smaller. A compaction that
+    /// rewrites the context is counted in the session's usage totals.
+    fn compact_messages(&mut self, messages: &[Message], focus: Option<&str>) -> Result<Vec<Message>, CompactFailure> {
         let (system, items) = messages.split_first().ok_or(CompactFailure::NoCutPoint)?;
         let keep_recent = self.config.compaction.as_ref().and_then(|c| c.keep_recent_tokens).unwrap_or(20000);
         let keep_context = self.config.compaction.as_ref().and_then(|c| c.keep_context).unwrap_or(true);
@@ -3422,6 +3575,7 @@ impl Agent {
         if write_context(&self.session_path, &replacement).is_err() {
             return Err(CompactFailure::Request("the session file could not be rewritten".into()));
         }
+        self.usage.compactions += 1;
         Ok(replacement)
     }
 
@@ -3461,8 +3615,9 @@ impl Agent {
 
     /// A model call for a summary: no tools, capped output. A summary
     /// request that overflows is not retried: the error stands and the
-    /// compaction gives up.
-    fn request_turn_with_cap(&self, messages: &[Message], cap: u64) -> Result<ParsedTurn, RequestFailure> {
+    /// compaction gives up. The answered request is counted in the
+    /// session's usage totals like any other.
+    fn request_turn_with_cap(&mut self, messages: &[Message], cap: u64) -> Result<ParsedTurn, RequestFailure> {
         let mut model = self.model.clone();
         model.max_output_tokens = Some(cap);
         let (body, parse): (Value, fn(&Value) -> Result<ParsedTurn, String>) = match model.wire {
@@ -3472,7 +3627,11 @@ impl Agent {
         let mut attempt = 0u32;
         loop {
             match self.send_once(&body) {
-                Ok(v) => return parse(&v).map_err(|e| RequestFailure { message: e, overflow: false }),
+                Ok(v) => {
+                    let parsed = parse(&v).map_err(|e| RequestFailure { message: e, overflow: false })?;
+                    self.record_usage(&parsed);
+                    return Ok(parsed);
+                }
                 Err(f) => {
                     if !f.retryable || attempt >= REQUEST_MAX_RETRIES {
                         return Err(RequestFailure { message: f.message, overflow: f.overflow });
@@ -3646,34 +3805,34 @@ mod tests {
         let mut agent = command_agent(&config);
         let mut settings = SessionSettings::new(&config, "q");
         // No argument: the status with model, effort and aliases.
-        let reply = run_command(&mut agent, &mut settings, "/model").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model", None).unwrap();
         assert_eq!(reply, "model: q (q-model)\neffort: xhigh\naliases: plain, q");
         // An effort value alone sets the effort.
-        let reply = run_command(&mut agent, &mut settings, "/model low").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model low", None).unwrap();
         assert!(reply.contains("effort: low"), "{reply}");
         assert_eq!(settings.effort(), Some("low"));
         // An alias switches and resets the effort to the configured value.
-        let reply = run_command(&mut agent, &mut settings, "/model plain").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model plain", None).unwrap();
         assert!(reply.contains("model: plain (plain-model)"), "{reply}");
         assert!(reply.contains("effort: none"), "{reply}");
         // Alias plus effort switches and sets it.
         let mut settings = SessionSettings::new(&config, "plain");
-        let reply = run_command(&mut agent, &mut settings, "/model q medium").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model q medium", None).unwrap();
         assert!(reply.contains("model: q (q-model)"), "{reply}");
         assert!(reply.contains("effort: medium"), "{reply}");
         // Refusals name the valid ones.
-        let reply = run_command(&mut agent, &mut settings, "/model bogus").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model bogus", None).unwrap();
         assert!(reply.contains("unknown model 'bogus'"), "{reply}");
         assert!(reply.contains("valid models: plain, q"), "{reply}");
         assert!(reply.contains("valid efforts: low, medium, high, xhigh"), "{reply}");
         // A model without an effort setting takes no effort with it.
-        let reply = run_command(&mut agent, &mut settings, "/model plain low").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model plain low", None).unwrap();
         assert_eq!(reply, "model 'plain' sets no reasoning effort");
         // Unknown arguments get a one-line usage reply, not an error.
-        let reply = run_command(&mut agent, &mut settings, "/model q low extra").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model q low extra", None).unwrap();
         assert_eq!(reply, "usage: /model [alias [effort]]");
         // A non-command line is not a command.
-        assert!(run_command(&mut agent, &mut settings, "/etc/hosts is wrong").is_none());
+        assert!(run_command(&mut agent, &mut settings, "/etc/hosts is wrong", None).is_none());
     }
 
     #[test]
@@ -4783,6 +4942,12 @@ mod tests {
             "usage": { "prompt_tokens": 2621 }
         });
         assert_eq!(parse_openai_response(&v).unwrap().prompt_tokens, Some(2621));
+        // The completion: openai usage.completion_tokens.
+        let v = json!({
+            "choices": [{ "message": { "role": "assistant", "content": "hi" } }],
+            "usage": { "prompt_tokens": 2621, "completion_tokens": 314 }
+        });
+        assert_eq!(parse_openai_response(&v).unwrap().completion_tokens, Some(314));
         // anthropic: input_tokens + cache_creation + cache_read.
         let v = json!({
             "content": [ { "type": "text", "text": "hi" } ],
@@ -4790,11 +4955,66 @@ mod tests {
             "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 500, "cache_read_input_tokens": 300 }
         });
         assert_eq!(parse_anthropic_response(&v).unwrap().prompt_tokens, Some(1800));
+        // The completion: anthropic usage.output_tokens.
+        let v = json!({
+            "content": [ { "type": "text", "text": "hi" } ],
+            "stop_reason": "end_turn",
+            "usage": { "input_tokens": 1000, "output_tokens": 271 }
+        });
+        let parsed = parse_anthropic_response(&v).unwrap();
+        assert_eq!(parsed.prompt_tokens, Some(1000));
+        assert_eq!(parsed.completion_tokens, Some(271));
         // No usage at all: nothing reported.
         let v = json!({ "choices": [{ "message": { "role": "assistant", "content": "hi" } }] });
-        assert_eq!(parse_openai_response(&v).unwrap().prompt_tokens, None);
+        let parsed = parse_openai_response(&v).unwrap();
+        assert_eq!(parsed.prompt_tokens, None);
+        assert_eq!(parsed.completion_tokens, None);
         let v = json!({ "content": [ { "type": "text", "text": "hi" } ], "stop_reason": "end_turn" });
-        assert_eq!(parse_anthropic_response(&v).unwrap().prompt_tokens, None);
+        let parsed = parse_anthropic_response(&v).unwrap();
+        assert_eq!(parsed.prompt_tokens, None);
+        assert_eq!(parsed.completion_tokens, None);
+    }
+
+    #[test]
+    fn usage_command_reports_the_context_counts_and_model() {
+        // /usage: the context now — the measured size, the window and the
+        // compaction limit — the session's counts, and the model. The
+        // counts are in memory only, and the reply says so.
+        let config: Config = serde_json::from_str(
+            r#"{
+              "default_model": "q",
+              "providers": { "local": { "wire": "openai", "url": "http://127.0.0.1:9/v1" } },
+              "models": { "q": { "provider": "local", "id": "q-model", "context_window": 32768 } }
+            }"#,
+        )
+        .unwrap();
+        let mut agent = command_agent(&config);
+        let mut settings = SessionSettings::new(&config, "q");
+        agent.usage = UsageTotals {
+            input_tokens: 1000,
+            output_tokens: 100,
+            requests: 2,
+            compactions: 1,
+            without_usage: 1,
+        };
+        // An empty transcript: the estimate is 0. The limit is the
+        // smaller of 32768 - 16384 and floor(0.85 * 32768).
+        let reply = run_command(&mut agent, &mut settings, "/usage", None).unwrap();
+        assert!(reply.contains("context: 0 / 32768 tokens"), "{reply}");
+        assert!(reply.contains("compaction limit: 16384 tokens"), "{reply}");
+        assert!(
+            reply.contains("requests: 2 (1000 input tokens, 100 output tokens, 1 without usage)"),
+            "{reply}"
+        );
+        assert!(reply.contains("compactions: 1"), "{reply}");
+        assert!(reply.contains("model: q (q-model)"), "{reply}");
+        assert!(
+            reply.contains("counts are in memory: they cover this process only; a resume starts from zero"),
+            "{reply}"
+        );
+        // Arguments are refused with the usage line.
+        let reply = run_command(&mut agent, &mut settings, "/usage now", None).unwrap();
+        assert_eq!(reply, "usage: /usage");
     }
 
     #[test]

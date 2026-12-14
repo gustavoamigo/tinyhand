@@ -637,3 +637,107 @@ fn single_shot_takes_no_commands() {
     assert!(msgs[1]["content"].as_str().unwrap().ends_with("/model\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn usage_command_replies_with_the_context_totals_and_the_model() {
+    // /usage replies with the context now — the measured size, the
+    // window and the compaction limit — the session's token and request
+    // counts, and the model. Requests with and without usage are both
+    // counted, and the reply says how many carried no usage.
+    let dir = tmpdir("usage-cmd");
+    let mock = common::MockProvider::start(vec![
+        common::text_response_with_usage("done one", 1000, 100),
+        text_response("done two"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["context_window"] = json!(262_144);
+    let config = write_config(&dir, &cfg);
+
+    let out = run_repl(&dir, &config, &["task one", "/usage", "task two", "/usage"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+
+    // The first reply: one request, with usage. The second: two
+    // requests, one of them without usage.
+    assert!(
+        stdout.contains("requests: 1 (1000 input tokens, 100 output tokens, 0 without usage)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("requests: 2 (1000 input tokens, 100 output tokens, 1 without usage)"),
+        "{stdout}"
+    );
+    // The context now: the measured size against the window, and the
+    // compaction limit — min(262144 - 16384, floor(0.85 * 262144)).
+    let ctx_line = stdout.lines().find(|l| l.starts_with("context: ")).expect("context line");
+    let used: u64 = ctx_line["context: ".len()..].split(' ').next().unwrap().parse().unwrap();
+    assert!(used >= 1000, "{ctx_line}");
+    assert!(ctx_line.ends_with("/ 262144 tokens"), "{ctx_line}");
+    assert!(stdout.contains("compaction limit: 222822 tokens"), "{stdout}");
+    // The model, the compaction count and the in-memory note.
+    assert!(stdout.contains("model: mock (mock-model)"), "{stdout}");
+    assert!(stdout.contains("compactions: 0"), "{stdout}");
+    assert!(
+        stdout.contains("counts are in memory: they cover this process only; a resume starts from zero"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usage_totals_count_the_anthropic_wire_fields() {
+    // On the anthropic wire the input is input_tokens + cache creation +
+    // cache read (1000 + 500 + 300 = 1800) and the output is
+    // output_tokens; a reply without usage counts as a request with
+    // unknown tokens.
+    let dir = tmpdir("usage-anthropic");
+    let mock = common::MockProvider::start(vec![
+        common::anthropic_text_response_with_output("done one", 1000, 500, 300, 100),
+        common::anthropic_text_response_without_usage("done two"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["providers"]["mock"]["wire"] = json!("anthropic");
+    cfg["models"]["mock"]["context_window"] = json!(262_144);
+    let config = write_config(&dir, &cfg);
+
+    let out = run_repl(&dir, &config, &["task one", "/usage", "task two", "/usage"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("requests: 1 (1800 input tokens, 100 output tokens, 0 without usage)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("requests: 2 (1800 input tokens, 100 output tokens, 1 without usage)"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usage_totals_count_the_compaction_request() {
+    // The summary request a compaction makes is a model request too: it
+    // is counted in the totals, and so is the compaction itself.
+    let dir = tmpdir("usage-compact");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo aaaaabbbbbcccccdddddeeeeefffffggggg", 100_000),
+        common::text_response_with_usage("The user asked for a task; early progress: none.", 500, 50),
+        common::text_response_with_usage("all done", 300, 30),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10, "keep_context": false });
+    let config = write_config(&dir, &cfg);
+
+    let out = run_repl(&dir, &config, &["do the task", "/usage"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("all done"), "{stdout}");
+    // Three requests: the main one, the summary, and the main one again.
+    assert_eq!(mock.requests().len(), 3, "{:?}", mock.requests());
+    assert!(
+        stdout.contains("requests: 3 (100800 input tokens, 80 output tokens, 0 without usage)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("compactions: 1"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -176,6 +176,7 @@ tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
   | `/autocompact` | Replies with the session's automatic-compaction state (§10) |
   | `/autocompact on` / `off` | Turns the session's automatic compaction on or off, in memory (§10) |
   | `/autocompact <n>%` / `<tokens>` | Sets the ratio or threshold_tokens, and turns it on (§10) |
+  | `/usage` | Replies with the context now, the session's token and request counts, and the model (§10) |
 
   The effort setting exists only for a model whose config sets
   `reasoning_effort`. Its values are `low`, `medium`, `high`, plus the
@@ -603,6 +604,17 @@ lengths are summed. Ids and signatures are excluded. Images are counted as
 4800. The full estimate of a request is system prompt + tool schemas + every
 message.
 
+Every request is counted in the session's usage totals, compaction summary
+requests included. The totals hold the input and output tokens the
+providers report — openai `usage.prompt_tokens` and
+`usage.completion_tokens`, anthropic the input sum above and
+`usage.output_tokens` — the number of requests, and the number of
+compactions. A response without usage counts as a request with unknown
+tokens. The counts live in memory only: a resumed session starts again from
+zero. `/usage` (§3) replies with them and with the context now — the
+measured size, the window and the compaction limit — and the model. There
+is no cost: tinyhand has no prices.
+
 ### The threshold
 
 Compaction runs when the measured size passes the limit. The limit is the
@@ -768,6 +780,13 @@ agent-initiated request.
   responses: the session commands (§3), each with a description and an
   input hint. The name carries no slash — ACP lists the command name, and
   the client adds the `/`.
+* `session/update` with `usage_update` — "Session usage updates": `used`,
+  the measured context size, and `size`, the model's context window. One
+  goes out after every model request that reports usage, with the prompt
+  size the provider reported, and after every compaction, with the new
+  estimate; a compaction summary request sends none. Only a model with a
+  context window gets them, and `cost` is never sent: tinyhand has no
+  prices.
 * `config_option_update` with the full option list when a `/model` command
   changes the session's model or effort, so the client's pickers follow.
 * `elicitation/create` (agent → client) when the model calls `ask_user`

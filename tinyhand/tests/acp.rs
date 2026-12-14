@@ -754,6 +754,10 @@ fn available_commands_update_after_new_and_load() {
     let auto = list.iter().find(|c| c["name"] == "autocompact").expect("autocompact listed");
     assert!(auto["description"].as_str().unwrap().contains("compaction"), "{auto}");
     assert!(auto["input"]["hint"].as_str().is_some(), "{auto}");
+    // /usage is listed too; it takes no argument, so it carries no hint.
+    let usage = list.iter().find(|c| c["name"] == "usage").expect("usage listed");
+    assert!(usage["description"].as_str().unwrap().contains("token"), "{usage}");
+    assert!(usage.get("input").is_none(), "{usage}");
     for c in list {
         assert!(!c["name"].as_str().unwrap().starts_with('/'), "{c}");
     }
@@ -767,6 +771,7 @@ fn available_commands_update_after_new_and_load() {
     assert!(list2.iter().any(|c| c["name"] == "model"), "{list2:?}");
     assert!(list2.iter().any(|c| c["name"] == "compact"), "{list2:?}");
     assert!(list2.iter().any(|c| c["name"] == "autocompact"), "{list2:?}");
+    assert!(list2.iter().any(|c| c["name"] == "usage"), "{list2:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1188,5 +1193,202 @@ fn model_command_replies_without_a_request_and_updates_options() {
     assert!(transcript.contains("hi"), "{transcript}");
     assert!(!transcript.contains("/model"), "a command line reached the transcript");
     assert!(!transcript.contains("other-model"), "a command reply reached the transcript");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn usage_updates(updates: &[Value]) -> Vec<&Value> {
+    updates
+        .iter()
+        .filter(|u| u["params"]["update"]["sessionUpdate"] == "usage_update")
+        .collect()
+}
+
+#[test]
+fn usage_update_reports_the_measured_context_after_each_request() {
+    // After every model request that reports usage, the agent sends a
+    // usage_update: used is the measured context size — the prompt size
+    // the provider reported — and size the model's context window. It
+    // never carries a cost: tinyhand has no prices.
+    let dir = tmpdir("usage-update");
+    let mock = common::MockProvider::start(vec![
+        common::bash_response_with_usage("c1", "echo hi", 1000),
+        common::text_response_with_usage("done", 1500, 60),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["context_window"] = json!(200_000);
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task" } ] }),
+    );
+    assert_eq!(client.await_response(3, &mut updates)["result"]["stopReason"], "end_turn");
+
+    // Two requests, two updates: one per request that reported usage.
+    let usage = usage_updates(&updates);
+    assert_eq!(usage.len(), 2, "{updates:?}");
+    assert_eq!(usage[0]["params"]["update"]["used"], 1000);
+    assert_eq!(usage[0]["params"]["update"]["size"], 200_000);
+    assert_eq!(usage[1]["params"]["update"]["used"], 1500);
+    assert_eq!(usage[1]["params"]["update"]["size"], 200_000);
+    for u in &usage {
+        assert!(u["params"]["update"].get("cost").is_none(), "no cost: {u}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usage_update_is_absent_without_a_context_window() {
+    // The model has no context window: there is nothing to report the
+    // measured size against, so no usage_update is sent even though the
+    // response reports usage.
+    let dir = tmpdir("usage-nowindow");
+    let mock = common::MockProvider::start(vec![common::text_response_with_usage("done", 1000, 60)]);
+    let config = write_config(&dir, &mock.config_json());
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task" } ] }),
+    );
+    assert_eq!(client.await_response(3, &mut updates)["result"]["stopReason"], "end_turn");
+    assert!(usage_updates(&updates).is_empty(), "{updates:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usage_update_follows_a_compaction() {
+    // /compact sends a usage_update with the new context estimate after
+    // the compaction, next to the reply naming the sizes before and after.
+    let dir = tmpdir("usage-compact-acp");
+    let done_b = "done B. ".repeat(30);
+    let mock = common::MockProvider::start(vec![
+        common::text_response_with_usage("done A", 1000, 10), // turn 1
+        bash_response("c1", "head -c 2000 /dev/zero | tr '\\0' 'x'"), // turn 2, tool call
+        common::text_response_with_usage(&done_b, 1200, 20), // turn 2, final
+        text_response("MAIN-SUM"),  // the summary
+        text_response("SPLIT-SUM"), // the split summary
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["context_window"] = json!(200_000);
+    // The threshold stays far away: only /compact compacts.
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task A" } ] }),
+    );
+    assert_eq!(client.await_response(3, &mut updates)["result"]["stopReason"], "end_turn");
+    client.request(
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task B" } ] }),
+    );
+    assert_eq!(client.await_response(4, &mut updates)["result"]["stopReason"], "end_turn");
+
+    // The /compact prompt: the reply names the sizes, and a usage_update
+    // follows with the new estimate.
+    let before = updates.len();
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/compact" } ] }),
+    );
+    assert_eq!(client.await_response(5, &mut updates)["result"]["stopReason"], "end_turn");
+    let fresh = &updates[before..];
+
+    let reply = agent_texts(fresh)
+        .into_iter()
+        .find(|t| t.contains("compacted:"))
+        .unwrap_or_else(|| panic!("no compacted reply in {fresh:?}"));
+    let after: u64 = reply
+        .split("-> ")
+        .nth(1)
+        .and_then(|part| part.trim_end_matches(" tokens").parse().ok())
+        .unwrap_or_else(|| panic!("no size after the arrow in {reply}"));
+    let usage = usage_updates(fresh);
+    assert_eq!(usage.len(), 1, "{fresh:?}");
+    assert_eq!(usage[0]["params"]["update"]["used"], after);
+    assert_eq!(usage[0]["params"]["update"]["size"], 200_000);
+    assert!(usage[0]["params"]["update"].get("cost").is_none(), "{:?}", usage[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usage_command_reports_the_session_counts_under_acp() {
+    // /usage through ACP: the session's counts travel with the session,
+    // so the reply carries every prompt's requests — with and without
+    // usage — not zeros.
+    let dir = tmpdir("usage-cmd-acp");
+    let mock = common::MockProvider::start(vec![
+        common::text_response_with_usage("done one", 1000, 100),
+        text_response("done two"),
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["context_window"] = json!(200_000);
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task one" } ] }),
+    );
+    assert_eq!(client.await_response(3, &mut updates)["result"]["stopReason"], "end_turn");
+    client.request(
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task two" } ] }),
+    );
+    assert_eq!(client.await_response(4, &mut updates)["result"]["stopReason"], "end_turn");
+
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/usage" } ] }),
+    );
+    assert_eq!(client.await_response(5, &mut updates)["result"]["stopReason"], "end_turn");
+    let reply = agent_texts(&updates)
+        .into_iter()
+        .find(|t| t.contains("requests:"))
+        .expect("the /usage reply");
+    assert!(
+        reply.contains("requests: 2 (1000 input tokens, 100 output tokens, 1 without usage)"),
+        "{reply}"
+    );
+    // The limit is the smaller of 200000 - 16384 and floor(0.85 * 200000).
+    assert!(reply.contains("compaction limit: 170000 tokens"), "{reply}");
+    assert!(reply.contains("model: mock (mock-model)"), "{reply}");
+    assert!(reply.contains("counts are in memory: they cover this process only; a resume starts from zero"), "{reply}");
     let _ = std::fs::remove_dir_all(&dir);
 }

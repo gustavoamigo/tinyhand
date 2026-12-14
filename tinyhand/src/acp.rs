@@ -40,6 +40,10 @@ struct SessionHandle {
     session_start_text: String,
     /// session/new's mcpServers, as compact JSON exactly as received.
     mcp_servers_json: String,
+    /// The session's token and request counts, in memory only: a loaded
+    /// session starts again from zero. The prompts and the commands run
+    /// against them and write them back.
+    usage: agent::UsageTotals,
 }
 
 /// The session's config options as ACP v1 `SessionConfigOption`s, as
@@ -258,6 +262,19 @@ impl Frontend for AcpFrontend {
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+    fn on_usage(&mut self, used: u64, size: u64) {
+        // ACP v1 "Session usage updates": the measured context size and
+        // the model's context window. Never a cost: tinyhand has no
+        // prices. The agent reports only when the model has a window.
+        self.acp.notify(
+            &self.session_id,
+            json!({
+                "sessionUpdate": "usage_update",
+                "used": used,
+                "size": size,
+            }),
+        );
+    }
     fn ask_user(&mut self, question: &str) -> Option<String> {
         // Only when the client advertised elicitation.form support.
         let (id, rx) = {
@@ -463,6 +480,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 busy: Arc::new(AtomicBool::new(false)),
                 session_start_text,
                 mcp_servers_json: mcp_servers,
+                usage: agent::UsageTotals::default(),
             };
             let models = {
                 let mut shared = acp.shared.lock().unwrap();
@@ -568,7 +586,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
             // against the session's settings and a short-lived agent built
             // like the prompt's; the settings are written back after.
             if agent::parse_command(&text).is_some() {
-                let (config, cwd, session_path, mut settings) = {
+                let (config, cwd, session_path, mut settings, usage, cancel) = {
                     let shared = acp.shared.lock().unwrap();
                     match shared.sessions.get(&session_id) {
                         Some(s) => (
@@ -576,6 +594,8 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                             s.cwd.clone(),
                             s.session_path.clone(),
                             s.settings.clone(),
+                            s.usage,
+                            s.cancel.clone(),
                         ),
                         None => {
                             acp.error(id, -32602, "unknown session".into());
@@ -590,13 +610,24 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     cwd,
                 );
                 agent.auto_compact = settings.auto_compact();
+                // The session's counts travel with the session: /usage
+                // reports them, and a /compact adds to them.
+                agent.usage = usage;
+                let mut fe = AcpFrontend {
+                    acp: acp.clone(),
+                    session_id: session_id.clone(),
+                    cancel,
+                    shared: acp.shared.clone(),
+                    tool_seq: 0,
+                };
                 let before = (settings.alias().to_string(), settings.effort().map(String::from));
-                let reply = agent::run_command(&mut agent, &mut settings, &text).unwrap_or_default();
+                let reply = agent::run_command(&mut agent, &mut settings, &text, Some(&mut fe)).unwrap_or_default();
                 let changed = (settings.alias().to_string(), settings.effort().map(String::from)) != before;
                 {
                     let mut shared = acp.shared.lock().unwrap();
                     if let Some(s) = shared.sessions.get_mut(&session_id) {
                         s.settings = settings;
+                        s.usage = agent.usage;
                     }
                 }
                 acp.notify(
@@ -624,7 +655,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 return;
             }
 
-            let (cwd, session_path, cancel, model_alias, effort, auto_compact, form_elicitation, busy, session_start_text, mcp_servers_json, client_name) = {
+            let (cwd, session_path, cancel, model_alias, effort, auto_compact, form_elicitation, busy, session_start_text, mcp_servers_json, client_name, usage) = {
                 let shared = acp.shared.lock().unwrap();
                 match shared.sessions.get(&session_id) {
                     Some(s) => {
@@ -644,6 +675,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                             s.session_start_text.clone(),
                             s.mcp_servers_json.clone(),
                             shared.client_name.clone(),
+                            s.usage,
                         )
                     }
                     None => {
@@ -676,6 +708,8 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 let mut agent = Agent::new(config, model, session_path, cwd);
                 // The session's /autocompact override, in memory only.
                 agent.auto_compact = auto_compact;
+                // The session's usage counts travel with the session.
+                agent.usage = usage;
                 agent.include_ask_user = form_elicitation;
                 agent.start_mode = "acp".into();
                 agent.client_name = client_name;
@@ -694,10 +728,19 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     acp: acp2.clone(),
                     session_id: session_id.clone(),
                     cancel: cancel.clone(),
-                    shared: shared2,
+                    shared: shared2.clone(),
                     tool_seq: 0,
                 };
-                let _ = tx.send(agent.run(Some(&text), &mut fe));
+                let outcome = agent.run(Some(&text), &mut fe);
+                // The counts the prompt made travel back to the session,
+                // so /usage and the next prompt see them.
+                {
+                    let mut shared = shared2.lock().unwrap();
+                    if let Some(s) = shared.sessions.get_mut(&session_id) {
+                        s.usage = agent.usage;
+                    }
+                }
+                let _ = tx.send(outcome);
             });
             // A third thread waits for the agent outcome so the reader
             // stays free to route elicitation responses and cancels.
@@ -856,6 +899,8 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                     // text is discarded (the first message is in the history).
                     session_start_text: String::new(),
                     mcp_servers_json: mcp_servers,
+                    // A loaded session's counts start again from zero.
+                    usage: agent::UsageTotals::default(),
                 });
                 config_options(&shared, shared.sessions.get(session_id).map(|s| &s.settings))
             };

@@ -164,6 +164,44 @@ pub fn finish_length_response(text: &str) -> Value {
     json!({ "choices": [ { "message": { "role": "assistant", "content": text }, "finish_reason": "length" } ] })
 }
 
+/// Canned assistant text reply with both openai usage fields:
+/// `usage.prompt_tokens` and `usage.completion_tokens`.
+pub fn text_response_with_usage(text: &str, prompt_tokens: u64, completion_tokens: u64) -> Value {
+    json!({
+        "choices": [ { "message": { "role": "assistant", "content": text } } ],
+        "usage": { "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens }
+    })
+}
+
+/// Canned anthropic text reply with every usage field the anthropic wire
+/// reports: input, cache creation, cache read and output tokens.
+pub fn anthropic_text_response_with_output(
+    text: &str,
+    input_tokens: u64,
+    cache_creation: u64,
+    cache_read: u64,
+    output_tokens: u64,
+) -> Value {
+    json!({
+        "content": [ { "type": "text", "text": text } ],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": input_tokens,
+            "cache_creation_input_tokens": cache_creation,
+            "cache_read_input_tokens": cache_read,
+            "output_tokens": output_tokens
+        }
+    })
+}
+
+/// Canned anthropic text reply without any usage.
+pub fn anthropic_text_response_without_usage(text: &str) -> Value {
+    json!({
+        "content": [ { "type": "text", "text": text } ],
+        "stop_reason": "end_turn"
+    })
+}
+
 /// Canned bash tool-call response with a reported prompt size (openai
 /// wire: `usage.prompt_tokens`).
 pub fn bash_response_with_usage(id: &str, command: &str, prompt_tokens: u64) -> Value {

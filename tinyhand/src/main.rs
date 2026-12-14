@@ -225,7 +225,7 @@ fn main() {
                 }
                 // A command's line and reply never reach the transcript or
                 // the model: print the reply and apply its changes.
-                if let Some(reply) = agent::run_command(&mut agent, &mut settings, &line) {
+                if let Some(reply) = agent::run_command(&mut agent, &mut settings, &line, Some(&mut fe)) {
                     println!("{reply}");
                     let _ = io::stdout().flush();
                     match agent.config.resolve(Some(settings.alias())) {
