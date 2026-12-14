@@ -10,6 +10,12 @@ use std::time::Duration;
 use common::{ask_user_response, bash_response, text_response, write_config};
 use serde_json::{json, Value};
 
+const COMPACT_SYSTEM: &str = include_str!("../prompts/compaction/system.md");
+const COMPACT_PREFIX: &str = include_str!("../prompts/compaction/prefix.md");
+const COMPACT_FORMAT: &str = include_str!("../prompts/compaction/format.md");
+const COMPACT_SPLIT_FORMAT: &str = include_str!("../prompts/compaction/split_format.md");
+const COMPACT_FOCUS: &str = include_str!("../prompts/compaction/focus.md");
+
 struct AcpClient {
     child: Child,
     rx: mpsc::Receiver<Value>,
@@ -710,7 +716,8 @@ fn config_flag_selects_the_config_file() {
 #[test]
 fn available_commands_update_after_new_and_load() {
     // After session/new and session/load the agent announces the session
-    // commands, each with a description and an input hint.
+    // commands, each with a description and an input hint. The names carry
+    // no slash — ACP lists the command name, the client adds the `/`.
     let dir = tmpdir("availcmds");
     let mock = common::MockProvider::start(vec![text_response("continued")]);
     let config = write_config(&dir, &mock.config_json());
@@ -734,9 +741,22 @@ fn available_commands_update_after_new_and_load() {
     let list = cmds["params"]["update"]["availableCommands"]
         .as_array()
         .expect("availableCommands");
-    let model = list.iter().find(|c| c["name"] == "/model").expect("/model listed");
+    let model = list.iter().find(|c| c["name"] == "model").expect("model listed");
     assert!(model["description"].as_str().unwrap().contains("model"), "{model}");
     assert!(model["input"]["hint"].as_str().is_some(), "{model}");
+    // /compact and /autocompact are listed the same way, with input hints.
+    let compact = list.iter().find(|c| c["name"] == "compact").expect("compact listed");
+    assert!(
+        compact["description"].as_str().unwrap().to_lowercase().contains("compact"),
+        "{compact}"
+    );
+    assert!(compact["input"]["hint"].as_str().is_some(), "{compact}");
+    let auto = list.iter().find(|c| c["name"] == "autocompact").expect("autocompact listed");
+    assert!(auto["description"].as_str().unwrap().contains("compaction"), "{auto}");
+    assert!(auto["input"]["hint"].as_str().is_some(), "{auto}");
+    for c in list {
+        assert!(!c["name"].as_str().unwrap().starts_with('/'), "{c}");
+    }
 
     client.request(3, "session/load", json!({ "sessionId": "loaded", "cwd": dir.to_string_lossy() }));
     client.await_response(3, &mut updates);
@@ -744,7 +764,9 @@ fn available_commands_update_after_new_and_load() {
     let list2 = cmds2["params"]["update"]["availableCommands"]
         .as_array()
         .expect("availableCommands");
-    assert!(list2.iter().any(|c| c["name"] == "/model"), "{list2:?}");
+    assert!(list2.iter().any(|c| c["name"] == "model"), "{list2:?}");
+    assert!(list2.iter().any(|c| c["name"] == "compact"), "{list2:?}");
+    assert!(list2.iter().any(|c| c["name"] == "autocompact"), "{list2:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -843,6 +865,247 @@ fn set_config_option_sets_the_effort() {
     let res = client.await_response(5, &mut updates);
     assert_eq!(res["result"]["stopReason"], "end_turn");
     assert_eq!(mock.requests()[0]["reasoning_effort"], json!("low"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The text of the `agent_message_chunk` updates seen so far, in order.
+fn agent_texts(updates: &[Value]) -> Vec<String> {
+    updates
+        .iter()
+        .filter(|u| u["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+        .map(|u| u["params"]["update"]["content"]["text"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[test]
+fn compact_command_compacts_and_carries_the_focus() {
+    // /compact through ACP: the reply goes out as agent text, the main
+    // summary request carries the user's focus, the split request does
+    // not, and the transcript is rewritten.
+    let dir = tmpdir("acpcompact");
+    let done_b = "done B. ".repeat(30);
+    let mock = common::MockProvider::start(vec![
+        text_response("done A"), // turn 1
+        bash_response("c1", "head -c 2000 /dev/zero | tr '\\0' 'x'"), // turn 2, tool call
+        text_response(&done_b),  // turn 2, final
+        text_response("MAIN-SUM"),  // the focused summary
+        text_response("SPLIT-SUM"), // the split summary
+    ]);
+    let mut cfg = mock.config_json();
+    // The threshold stays far away: only /compact compacts.
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task A" } ] }),
+    );
+    assert_eq!(client.await_response(3, &mut updates)["result"]["stopReason"], "end_turn");
+    client.request(
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task B" } ] }),
+    );
+    assert_eq!(client.await_response(4, &mut updates)["result"]["stopReason"], "end_turn");
+
+    let focus = "keep the paths src/main.rs and src/lib.rs in full detail";
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": format!("/compact {focus}") } ] }),
+    );
+    let res = client.await_response(5, &mut updates);
+    assert_eq!(res["result"]["stopReason"], "end_turn", "{res}");
+    // The reply: the size before and after.
+    let texts = agent_texts(&updates);
+    assert!(
+        texts.iter().any(|t| t.contains("compacted:")),
+        "{texts:?}"
+    );
+
+    // The summary requests: the main one carries the focus — the format
+    // text plus the focus file's text with {focus} replaced — and the
+    // split one does not.
+    let reqs = mock.requests();
+    let summaries: Vec<&Value> = reqs
+        .iter()
+        .filter(|r| r["messages"][0]["content"] == COMPACT_SYSTEM)
+        .collect();
+    assert_eq!(summaries.len(), 2, "{reqs:?}");
+    let focused: Vec<&&Value> = summaries
+        .iter()
+        .filter(|r| r["messages"][1]["content"].as_str().unwrap().contains("<focus>"))
+        .collect();
+    assert_eq!(focused.len(), 1, "{summaries:?}");
+    let focused_content = focused[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        focused_content.ends_with(&format!("{COMPACT_FORMAT}\n\n{}", COMPACT_FOCUS.replace("{focus}", focus))),
+        "{focused_content}"
+    );
+    let split = summaries
+        .iter()
+        .find(|r| r["messages"][1]["content"].as_str().unwrap().ends_with(COMPACT_SPLIT_FORMAT))
+        .expect("the split summary request");
+    assert!(
+        !split["messages"][1]["content"].as_str().unwrap().contains("<focus>"),
+        "{split:?}"
+    );
+
+    // The transcript was rewritten with the summary; the command line and
+    // its focus never reached it.
+    let session_file = dir.join(".tinyhand/sessions").join(format!("{session_id}.jsonl"));
+    let msgs = common::read_jsonl(&session_file);
+    let head = msgs
+        .iter()
+        .find(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains(COMPACT_PREFIX))
+        .expect("the summary head");
+    let head_text = head["content"].as_str().unwrap();
+    assert!(head_text.contains("MAIN-SUM"), "{head_text}");
+    assert!(head_text.contains("SPLIT-SUM"), "{head_text}");
+    let transcript = serde_json::to_string(&msgs).unwrap();
+    assert!(!transcript.contains("/compact"), "the command line reached the transcript");
+    assert!(!transcript.contains("src/main.rs"), "the focus reached the transcript");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autocompact_command_forms_and_resume() {
+    // /autocompact through ACP: the status, the limit, and the override.
+    // A resume in a new process follows the config again.
+    let dir = tmpdir("acpautocompact");
+    let mock = common::MockProvider::start(vec![text_response("ok")]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["context_window"] = json!(262_144);
+    let config = write_config(&dir, &cfg);
+
+    // The first process: a prompt creates the transcript, then the
+    // session's override.
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "hi" } ] }),
+    );
+    assert_eq!(client.await_response(3, &mut updates)["result"]["stopReason"], "end_turn");
+
+    // No argument: on, the limit, and how it is worked out.
+    client.request(
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/autocompact" } ] }),
+    );
+    assert_eq!(client.await_response(4, &mut updates)["result"]["stopReason"], "end_turn");
+    let texts = agent_texts(&updates);
+    assert!(
+        texts.iter().any(|t| t.contains(
+            "automatic compaction: on\nlimit: 222822 tokens\nwindow: 262144, reserve: 16384, ratio: 0.85, threshold_tokens: none"
+        )),
+        "{texts:?}"
+    );
+
+    // off, then the ratio: the override turns it off and sets the limit.
+    client.request(
+        5,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/autocompact off" } ] }),
+    );
+    assert_eq!(client.await_response(5, &mut updates)["result"]["stopReason"], "end_turn");
+    client.request(
+        6,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/autocompact 50%" } ] }),
+    );
+    assert_eq!(client.await_response(6, &mut updates)["result"]["stopReason"], "end_turn");
+    let texts = agent_texts(&updates);
+    assert!(texts.iter().any(|t| t.contains("automatic compaction: off\nlimit: 222822 tokens")), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains("automatic compaction: on") && t.contains("ratio: 0.5") && t.contains("limit: 131072 tokens")),
+        "{texts:?}"
+    );
+    drop(client);
+
+    // A new process resumes the session: the override is gone, the config
+    // is back.
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(
+        2,
+        "session/load",
+        json!({ "sessionId": session_id, "cwd": dir.to_string_lossy() }),
+    );
+    assert!(client.await_response(2, &mut updates).get("result").is_some());
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/autocompact" } ] }),
+    );
+    assert_eq!(client.await_response(3, &mut updates)["result"]["stopReason"], "end_turn");
+    let texts = agent_texts(&updates);
+    assert!(
+        texts.iter().any(|t| t.contains(
+            "automatic compaction: on\nlimit: 222822 tokens\nwindow: 262144, reserve: 16384, ratio: 0.85, threshold_tokens: none"
+        )),
+        "{texts:?}"
+    );
+    // No command reached the model.
+    assert_eq!(mock.requests().len(), 1, "{:?}", mock.requests());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn autocompact_off_stops_acp_overflow_recovery() {
+    // With the session's automatic compaction off, a context overflow is
+    // not recovered from: the prompt fails with the provider's error, with
+    // no summary request and no retry.
+    let dir = tmpdir("acpoverflow");
+    let mock = common::MockProvider::start_with(vec![
+        common::bash_response_with_usage("c1", "echo hi", 100_000).into(),
+        common::context_overflow_status("OVERFLOW-MARKER: the maximum context length is 100000 tokens").into(),
+    ]);
+    let mut cfg = mock.config_json();
+    // The threshold stays far above the reported usage: automatic
+    // compaction never runs on its own.
+    cfg["compaction"] = json!({ "threshold_tokens": 500_000 });
+    let config = write_config(&dir, &cfg);
+    let mut client = AcpClient::start(&dir, &config);
+    let mut updates = Vec::new();
+    client.request(1, "initialize", json!({ "protocolVersion": 1, "clientCapabilities": {} }));
+    client.await_response(1, &mut updates);
+    client.request(2, "session/new", json!({ "cwd": dir.to_string_lossy() }));
+    let new = client.await_response(2, &mut updates);
+    let session_id = new["result"]["sessionId"].as_str().unwrap().to_string();
+    client.request(
+        3,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "/autocompact off" } ] }),
+    );
+    assert_eq!(client.await_response(3, &mut updates)["result"]["stopReason"], "end_turn");
+    client.request(
+        4,
+        "session/prompt",
+        json!({ "sessionId": session_id, "prompt": [ { "type": "text", "text": "task A" } ] }),
+    );
+    let res = client.await_response(4, &mut updates);
+    let message = res["error"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("OVERFLOW-MARKER"), "{res}");
+    // Exactly two requests: no summary, no retry.
+    assert_eq!(mock.requests().len(), 2, "{:?}", mock.requests());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

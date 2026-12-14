@@ -171,6 +171,11 @@ tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
   | `/model <alias>` | Switches the model; the effort resets to the new model's configured value |
   | `/model <alias> <effort>` | Switches the model and sets the effort |
   | `/model <effort>` | Sets the effort alone, when the value is one the model takes |
+  | `/compact` | Compacts the session now, whatever the threshold (§10) |
+  | `/compact <text>` | The same, with the summary focused on the text (§10) |
+  | `/autocompact` | Replies with the session's automatic-compaction state (§10) |
+  | `/autocompact on` / `off` | Turns the session's automatic compaction on or off, in memory (§10) |
+  | `/autocompact <n>%` / `<tokens>` | Sets the ratio or threshold_tokens, and turns it on (§10) |
 
   The effort setting exists only for a model whose config sets
   `reasoning_effort`. Its values are `low`, `medium`, `high`, plus the
@@ -656,7 +661,49 @@ A model request can fail with a context overflow (§9). The harness recovers
 from it. It compacts regardless of the threshold and retries the request
 once. If compaction cannot produce a smaller context, or the retry overflows
 again, the run fails with the provider's original error. Recovery respects
-`compaction.enabled: false`; the error stands, as it always did.
+`compaction.enabled: false` and the session's `/autocompact` off; the error
+stands, as it always did.
+
+### The compaction commands
+
+Two session commands (§3) run this compaction.
+
+**`/compact`** compacts the session now, whatever the threshold. It is the
+compaction above: the same cut point, the same kept recent messages, the
+same context block handling, the same "used only when smaller" rule. It
+works when `compaction.enabled` is false. The reply names the size before
+and after, or why nothing changed: no valid cut point, a summary that would
+not be smaller, or a failed summary request.
+
+The text after the command is the summary's focus. The file
+`prompts/compaction/focus.md` carries it:
+
+```
+<focus>
+{focus}
+</focus>
+The user asked for this checkpoint to focus on the above. Keep everything it names in full detail, with exact paths, names and values; summarize the rest more briefly.
+```
+
+`{focus}` is replaced by the user's text. The block is appended after the
+format text of the main summary request; the split request for an early part
+of a turn does not carry it. Without the text, the summary request is byte
+for byte what automatic compaction sends.
+
+**`/autocompact`** changes the session's automatic compaction, in memory
+only: a resume follows the config again. Its forms:
+
+| Form | What it does |
+| :-- | :-- |
+| `/autocompact` | Replies with whether automatic compaction is on, the limit, and how it is worked out: window, reserve, ratio, threshold_tokens |
+| `/autocompact on` | Turns it on |
+| `/autocompact off` | Turns it off |
+| `/autocompact <n>%` | Sets the ratio — greater than 0, at most 100 — and turns it on |
+| `/autocompact <tokens>` | Sets threshold_tokens and turns it on |
+
+The override sits on top of the config: the ratio and threshold_tokens it
+sets replace the config's, and the config's fill the rest. Invalid values
+are refused with the valid forms.
 
 ## 11. Session Files & Folders
 
@@ -719,7 +766,8 @@ agent-initiated request.
   `tool_call_update` (`status: "completed"`, the output as text content).
 * `available_commands_update`, after the `session/new` and `session/load`
   responses: the session commands (§3), each with a description and an
-  input hint.
+  input hint. The name carries no slash — ACP lists the command name, and
+  the client adds the `/`.
 * `config_option_update` with the full option list when a `/model` command
   changes the session's model or effort, so the client's pickers follow.
 * `elicitation/create` (agent → client) when the model calls `ask_user`

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::agent::{self, Agent, ChildPid, Frontend, ToolCall};
-use crate::config::Config;
+use crate::config::{Config, ResolvedModel, Wire};
 
 const PROTOCOL_VERSION: i64 = 1;
 const JSONRPC: &str = "2.0";
@@ -29,8 +29,8 @@ const JSONRPC: &str = "2.0";
 struct SessionHandle {
     cwd: PathBuf,
     session_path: PathBuf,
-    /// The session's model and effort settings, which the `/model` command
-    /// and the config options change.
+    /// The session's model, effort and `/autocompact` settings, which the
+    /// session commands and the config options change.
     settings: agent::SessionSettings,
     cancel: Arc<AtomicBool>,
     child: Arc<Mutex<Option<ChildPid>>>,
@@ -104,6 +104,25 @@ fn tool_title(call: &ToolCall, input: &Value) -> String {
         .filter(|d| !d.is_empty())
         .unwrap_or(call.function.name.as_str())
         .to_string()
+}
+
+/// The model a session's commands run against: the session's alias and
+/// effort, resolved like a prompt's. A session whose alias does not resolve
+/// yet (no `default_model` configured) still gets the commands that only
+/// read the config — `/model` and `/autocompact` — against a placeholder
+/// model with no window; `/compact` fails like a prompt would.
+fn command_model(config: &Config, alias: &str, effort: Option<String>) -> ResolvedModel {
+    config.resolve(Some(alias)).unwrap_or_else(|_| ResolvedModel {
+        alias: alias.to_string(),
+        model_id: alias.to_string(),
+        wire: Wire::Openai,
+        url: String::new(),
+        api_key: None,
+        reasoning_effort: effort,
+        max_output_tokens: None,
+        context_window: None,
+        send_reasoning: None,
+    })
 }
 
 /// Switch a session's model alias; errors on unknown session/model. The
@@ -545,28 +564,41 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
 
             // A session command never reaches the model: it runs here, its
             // reply goes out as agent text, and the turn ends. Its line and
-            // reply are never added to the transcript.
+            // reply are never added to the transcript. The command runs
+            // against the session's settings and a short-lived agent built
+            // like the prompt's; the settings are written back after.
             if agent::parse_command(&text).is_some() {
-                let (reply, changed) = {
-                    let mut shared = acp.shared.lock().unwrap();
-                    if !shared.sessions.contains_key(&session_id) {
-                        acp.error(id, -32602, "unknown session".into());
-                        return;
+                let (config, cwd, session_path, mut settings) = {
+                    let shared = acp.shared.lock().unwrap();
+                    match shared.sessions.get(&session_id) {
+                        Some(s) => (
+                            shared.config.clone(),
+                            s.cwd.clone(),
+                            s.session_path.clone(),
+                            s.settings.clone(),
+                        ),
+                        None => {
+                            acp.error(id, -32602, "unknown session".into());
+                            return;
+                        }
                     }
-                    let config = shared.config.clone();
-                    let session = shared.sessions.get_mut(&session_id).unwrap();
-                    let before = (
-                        session.settings.alias().to_string(),
-                        session.settings.effort().map(String::from),
-                    );
-                    let reply = agent::run_command(&config, &mut session.settings, &text)
-                        .unwrap_or_default();
-                    let changed = (
-                        session.settings.alias().to_string(),
-                        session.settings.effort().map(String::from),
-                    ) != before;
-                    (reply, changed)
                 };
+                let mut agent = Agent::new(
+                    config.clone(),
+                    command_model(&config, settings.alias(), settings.effort().map(String::from)),
+                    session_path,
+                    cwd,
+                );
+                agent.auto_compact = settings.auto_compact();
+                let before = (settings.alias().to_string(), settings.effort().map(String::from));
+                let reply = agent::run_command(&mut agent, &mut settings, &text).unwrap_or_default();
+                let changed = (settings.alias().to_string(), settings.effort().map(String::from)) != before;
+                {
+                    let mut shared = acp.shared.lock().unwrap();
+                    if let Some(s) = shared.sessions.get_mut(&session_id) {
+                        s.settings = settings;
+                    }
+                }
                 acp.notify(
                     &session_id,
                     json!({
@@ -592,7 +624,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 return;
             }
 
-            let (cwd, session_path, cancel, model_alias, effort, form_elicitation, busy, session_start_text, mcp_servers_json, client_name) = {
+            let (cwd, session_path, cancel, model_alias, effort, auto_compact, form_elicitation, busy, session_start_text, mcp_servers_json, client_name) = {
                 let shared = acp.shared.lock().unwrap();
                 match shared.sessions.get(&session_id) {
                     Some(s) => {
@@ -606,6 +638,7 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                             s.cancel.clone(),
                             s.settings.alias().to_string(),
                             s.settings.effort().map(String::from),
+                            s.settings.auto_compact(),
                             shared.form_elicitation,
                             s.busy.clone(),
                             s.session_start_text.clone(),
@@ -641,6 +674,8 @@ fn handle_message(acp: &Arc<Acp>, msg: Value) {
                 // unchanged.
                 model.reasoning_effort = effort;
                 let mut agent = Agent::new(config, model, session_path, cwd);
+                // The session's /autocompact override, in memory only.
+                agent.auto_compact = auto_compact;
                 agent.include_ask_user = form_elicitation;
                 agent.start_mode = "acp".into();
                 agent.client_name = client_name;

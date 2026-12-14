@@ -1,6 +1,7 @@
-//! Session commands in the interactive CLI: recognition, the replies, and
-//! the effort they set on later requests. Single-shot mode takes no
-//! commands: there every argument is the prompt.
+//! Session commands in the interactive CLI: recognition, the replies, the
+//! effort they set on later requests, and the compaction commands —
+//! `/compact` and `/autocompact`. Single-shot mode takes no commands:
+//! there every argument is the prompt.
 
 mod common;
 
@@ -8,8 +9,14 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use common::{text_response, write_config};
+use common::{bash_response, text_response, write_config};
 use serde_json::json;
+
+const COMPACT_SYSTEM: &str = include_str!("../prompts/compaction/system.md");
+const COMPACT_PREFIX: &str = include_str!("../prompts/compaction/prefix.md");
+const COMPACT_FORMAT: &str = include_str!("../prompts/compaction/format.md");
+const COMPACT_SPLIT_FORMAT: &str = include_str!("../prompts/compaction/split_format.md");
+const COMPACT_FOCUS: &str = include_str!("../prompts/compaction/focus.md");
 
 fn tinyhand_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tinyhand")
@@ -25,7 +32,13 @@ fn tmpdir(tag: &str) -> std::path::PathBuf {
 /// Run the interactive CLI: every input line goes to stdin, then stdin
 /// closes and the process ends.
 fn run_repl(cwd: &Path, config: &Path, lines: &[&str]) -> std::process::Output {
+    run_repl_args(cwd, config, &[], lines)
+}
+
+/// The interactive CLI with extra arguments (e.g. `--session <path>`).
+fn run_repl_args(cwd: &Path, config: &Path, args: &[&str], lines: &[&str]) -> std::process::Output {
     let mut child = Command::new(tinyhand_bin())
+        .args(args)
         .current_dir(cwd)
         .env("TINYHAND_CONFIG", config)
         .env("HOME", cwd)
@@ -214,6 +227,394 @@ fn repl_model_command_refusals_and_usage() {
     // None of it reached the model or a transcript.
     assert!(mock.requests().is_empty(), "a command reached the model");
     assert!(!dir.join(".tinyhand/sessions").join("x").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Seed a session file with the same four messages in `dir`: a system
+/// message, a long task, a reply, and a second task. The reply is long
+/// enough that the cut lands on it with `keep_recent_tokens: 10`.
+fn seed_session(dir: &Path, task: &str, reply: &str) {
+    let sessions = dir.join(".tinyhand/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(
+        sessions.join("seed.jsonl"),
+        format!(
+            "{{\"role\":\"system\",\"content\":\"seed system\"}}\n\
+             {{\"role\":\"user\",\"content\":\"{task}\"}}\n\
+             {{\"role\":\"assistant\",\"content\":\"{reply}\"}}\n\
+             {{\"role\":\"user\",\"content\":\"task B\"}}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn repl_compact_without_text_matches_the_automatic_request() {
+    // /compact with no text compacts with the same compaction automatic
+    // compaction runs: over the same session state its summary request is
+    // byte for byte what automatic compaction sends.
+    let dir_a = tmpdir("compact-auto");
+    let dir_b = tmpdir("compact-cmd");
+    let mock = common::MockProvider::start(vec![
+        text_response("SUMMARY-ONE"), // run A: the automatic summary
+        text_response("ok A"),        // run A: the turn after compaction
+        text_response("SUMMARY-ONE"), // run B: the /compact summary
+    ]);
+    let mut cfg = mock.config_json();
+    // A one-token threshold: automatic compaction runs on any context.
+    cfg["compaction"] = json!({ "threshold_tokens": 1, "keep_recent_tokens": 10 });
+    let config = write_config(&dir_a, &cfg);
+    let task = "task A. ".repeat(50);
+    let reply = "done A done A done A";
+    seed_session(&dir_a, &task, reply);
+    seed_session(&dir_b, &task, reply);
+
+    // Run A: automatic compaction — the threshold triggers before the
+    // turn's first request.
+    let out_a = run_cli(
+        &dir_a,
+        &config,
+        &["--session", ".tinyhand/sessions/seed.jsonl", "task B"],
+    );
+    assert!(out_a.status.success(), "{}", String::from_utf8_lossy(&out_a.stderr));
+
+    // Run B: the same session, compacted with /compact.
+    let out_b = run_repl_args(
+        &dir_b,
+        &config,
+        &["--session", ".tinyhand/sessions/seed.jsonl"],
+        &["/compact"],
+    );
+    assert!(out_b.status.success(), "{}", String::from_utf8_lossy(&out_b.stderr));
+    let stdout = String::from_utf8_lossy(&out_b.stdout);
+    assert!(stdout.contains("compacted:"), "{stdout}");
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3, "{reqs:?}");
+    // Run A: the automatic summary request, then the turn. Run B: the
+    // /compact summary request. The two summary requests are identical.
+    assert_eq!(reqs[0]["messages"][0]["content"], COMPACT_SYSTEM);
+    assert_eq!(reqs[0], reqs[2], "the summary requests differ");
+    // Run B compacted: the transcript was rewritten and the original
+    // archived.
+    let session = dir_b.join(".tinyhand/sessions/seed.jsonl");
+    let msgs = common::read_jsonl(&session);
+    assert!(msgs.iter().any(|m| m["role"] == "user"
+        && m["content"].as_str().unwrap_or("").starts_with(COMPACT_PREFIX)));
+    assert!(session.with_extension("").join("compaction-0001.json").is_file());
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn repl_compact_with_text_carries_the_focus() {
+    // /compact <text>: the main summary request carries the user's focus —
+    // the focus file's text, appended after the format text — and the
+    // split request for the early part of a turn does not.
+    let dir = tmpdir("compact-focus");
+    let done_b = "done B. ".repeat(30);
+    let mock = common::MockProvider::start(vec![
+        text_response("done A"), // turn 1
+        bash_response("c1", "head -c 2000 /dev/zero | tr '\\0' 'x'"), // turn 2, tool call
+        text_response(&done_b),  // turn 2, final
+        text_response("MAIN-SUM"),  // the focused summary
+        text_response("SPLIT-SUM"), // the split summary
+    ]);
+    let mut cfg = mock.config_json();
+    // The threshold stays far away: only /compact compacts.
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let focus = "keep the paths src/main.rs and src/lib.rs in full detail";
+
+    let out = run_repl(
+        &dir,
+        &config,
+        &["task A", "task B", &format!("/compact {focus}")],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("compacted:"), "{stdout}");
+
+    let reqs = mock.requests();
+    let summaries: Vec<&serde_json::Value> = reqs
+        .iter()
+        .filter(|r| r["messages"][0]["content"] == COMPACT_SYSTEM)
+        .collect();
+    assert_eq!(summaries.len(), 2, "{reqs:?}");
+    // Exactly one summary request carries the focus: the main one, over
+    // the first turn. Its content is the format text plus the focus file's
+    // text with {focus} replaced.
+    let focused: Vec<&&serde_json::Value> = summaries
+        .iter()
+        .filter(|r| r["messages"][1]["content"].as_str().unwrap().contains("<focus>"))
+        .collect();
+    assert_eq!(focused.len(), 1, "{summaries:?}");
+    let focused_content = focused[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(focused_content.starts_with("<conversation>\n"), "{focused_content}");
+    assert!(focused_content.contains("[User]: task A"), "{focused_content}");
+    assert!(
+        focused_content.ends_with(&format!("{COMPACT_FORMAT}\n\n{}", COMPACT_FOCUS.replace("{focus}", focus))),
+        "{focused_content}"
+    );
+    // The split request — the early part of the second turn — carries no
+    // focus and ends with the split format text.
+    let split = summaries
+        .iter()
+        .find(|r| {
+            r["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with(COMPACT_SPLIT_FORMAT)
+        })
+        .expect("the split summary request");
+    let split_content = split["messages"][1]["content"].as_str().unwrap();
+    assert!(!split_content.contains("<focus>"), "{split_content}");
+    assert!(split_content.contains("task B"), "{split_content}");
+
+    // The transcript was rewritten with both summaries; the command line
+    // and its focus never reached it. The head keeps the context block:
+    // the block, then the prefix, the summary and the suffix.
+    let session = session_jsonl(&dir);
+    let msgs = common::read_jsonl(&session);
+    let head = msgs
+        .iter()
+        .find(|m| m["role"] == "user" && m["content"].as_str().unwrap_or("").contains(COMPACT_PREFIX))
+        .expect("the summary head");
+    let head_text = head["content"].as_str().unwrap();
+    assert!(head_text.starts_with("<context>"), "{head_text}");
+    assert!(head_text.contains(&format!("</context>\n\n{COMPACT_PREFIX}")), "{head_text}");
+    assert!(head_text.contains("MAIN-SUM"), "{head_text}");
+    assert!(head_text.contains("## Current Task (Early Messages)"), "{head_text}");
+    assert!(head_text.contains("SPLIT-SUM"), "{head_text}");
+    let transcript = serde_json::to_string(&msgs).unwrap();
+    assert!(!transcript.contains("/compact"), "the command line reached the transcript");
+    assert!(!transcript.contains("src/main.rs"), "the focus reached the transcript");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_compact_works_when_compaction_is_disabled() {
+    // /compact works with compaction.enabled false: automatic compaction
+    // never runs, but the command compacts.
+    let dir = tmpdir("compact-disabled");
+    let done_a = "done A. ".repeat(6);
+    let mock = common::MockProvider::start(vec![text_response(&done_a), text_response("SUMMARY-ONE")]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "enabled": false, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+    let task = "task A. ".repeat(40);
+
+    let out = run_repl(&dir, &config, &[task.as_str(), "/compact"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("compacted:"), "{stdout}");
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2, "{reqs:?}");
+    // The turn's request carried no summary; the second is the summary
+    // request /compact made.
+    assert!(!reqs[0].to_string().contains(COMPACT_PREFIX), "{:?}", reqs[0]);
+    assert_eq!(reqs[1]["messages"][0]["content"], COMPACT_SYSTEM);
+    let session = session_jsonl(&dir);
+    let msgs = common::read_jsonl(&session);
+    assert!(msgs.iter().any(|m| m["role"] == "user"
+        && m["content"].as_str().unwrap_or("").contains(COMPACT_PREFIX)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_compact_without_a_cut_point_changes_nothing() {
+    // A session too small to cut: /compact says so and changes nothing —
+    // no summary request, no rewrite, no archive.
+    let dir = tmpdir("compact-nocut");
+    let mock = common::MockProvider::start(vec![text_response("done A")]);
+    let mut cfg = mock.config_json();
+    // The default keep_recent (20000) keeps the whole small session.
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000 });
+    let config = write_config(&dir, &cfg);
+
+    let out = run_repl(&dir, &config, &["task A", "/compact"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("nothing changed: no valid cut point"), "{stdout}");
+    assert_eq!(mock.requests().len(), 1, "no summary request was made");
+    let session = session_jsonl(&dir);
+    let msgs = common::read_jsonl(&session);
+    assert_eq!(msgs.len(), 3, "the transcript is unchanged");
+    assert!(!session.with_extension("").join("compaction-0001.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_compact_summary_not_smaller_changes_nothing() {
+    // A summary that would not be smaller than what it replaces: /compact
+    // says so and changes nothing.
+    let dir = tmpdir("compact-notsmaller");
+    let done_b = "done B. ".repeat(30);
+    let big = "x".repeat(5_000);
+    let mock = common::MockProvider::start(vec![
+        text_response("done A"),
+        bash_response("c1", "echo hi"),
+        text_response(&done_b),
+        text_response(&big), // the main summary: huge
+        text_response(&big), // the split summary: huge
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+
+    let out = run_repl(&dir, &config, &["task A", "task B", "/compact"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("nothing changed: the summary would not be smaller"),
+        "{stdout}"
+    );
+    // Both summary requests ran; the transcript is unchanged.
+    assert_eq!(mock.requests().len(), 5, "{:?}", mock.requests());
+    let session = session_jsonl(&dir);
+    let msgs = common::read_jsonl(&session);
+    assert!(!msgs.iter().any(|m| m["content"].as_str().unwrap_or("").starts_with(COMPACT_PREFIX)));
+    assert!(!session.with_extension("").join("compaction-0001.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_compact_failed_summary_request_changes_nothing() {
+    // A failed summary request: /compact says the request failed and
+    // changes nothing.
+    let dir = tmpdir("compact-failed");
+    let done_b = "done B. ".repeat(30);
+    let mock = common::MockProvider::start_with(vec![
+        text_response("done A").into(),
+        bash_response("c1", "echo hi").into(),
+        text_response(&done_b).into(),
+        common::Canned::Status {
+            code: 400,
+            body: json!({ "error": { "message": "SUMMARY-BOOM" } }).to_string(),
+            retry_after: None,
+        },
+    ]);
+    let mut cfg = mock.config_json();
+    cfg["compaction"] = json!({ "threshold_tokens": 50_000, "keep_recent_tokens": 10 });
+    let config = write_config(&dir, &cfg);
+
+    let out = run_repl(&dir, &config, &["task A", "task B", "/compact"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("nothing changed: the summary request failed"), "{stdout}");
+    assert!(stdout.contains("SUMMARY-BOOM"), "{stdout}");
+    // The turn's three requests plus the failed summary; no retry.
+    assert_eq!(mock.requests().len(), 4, "{:?}", mock.requests());
+    let session = session_jsonl(&dir);
+    let msgs = common::read_jsonl(&session);
+    assert!(!msgs.iter().any(|m| m["content"].as_str().unwrap_or("").starts_with(COMPACT_PREFIX)));
+    assert!(!session.with_extension("").join("compaction-0001.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_autocompact_forms_report_the_limit() {
+    // Every /autocompact form: the status, the limit, and how it is worked
+    // out. Invalid values are refused with the valid forms.
+    let dir = tmpdir("autocompact");
+    let mock = common::MockProvider::start(vec![]);
+    let mut cfg = mock.config_json();
+    cfg["models"]["mock"]["context_window"] = json!(262_144);
+    let config = write_config(&dir, &cfg);
+
+    let out = run_repl(
+        &dir,
+        &config,
+        &[
+            "/autocompact",
+            "/autocompact off",
+            "/autocompact on",
+            "/autocompact 50%",
+            "/autocompact 100%",
+            "/autocompact 20000",
+            "/autocompact bogus",
+            "/autocompact 0%",
+            "/autocompact 101%",
+            "/autocompact -5",
+            "/autocompact on off",
+        ],
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // No argument: on, the limit, and the values it is worked out from.
+    assert!(
+        stdout.contains(
+            "automatic compaction: on\nlimit: 222822 tokens\nwindow: 262144, reserve: 16384, ratio: 0.85, threshold_tokens: none"
+        ),
+        "{stdout}"
+    );
+    // off and on.
+    assert!(stdout.contains("automatic compaction: off\nlimit: 222822 tokens"), "{stdout}");
+    // The ratio sets the limit: 50% of 262,144 is 131,072.
+    assert!(stdout.contains("ratio: 0.5"), "{stdout}");
+    assert!(stdout.contains("limit: 131072 tokens"), "{stdout}");
+    // 100% lifts the ratio cap; the reserve still holds the limit.
+    assert!(stdout.contains("ratio: 1, threshold_tokens: none"), "{stdout}");
+    assert!(stdout.contains("limit: 245760 tokens"), "{stdout}");
+    // The threshold sets the limit.
+    assert!(stdout.contains("threshold_tokens: 20000"), "{stdout}");
+    assert!(stdout.contains("limit: 20000 tokens"), "{stdout}");
+    // Invalid values are refused with the valid forms.
+    let valid_forms = "invalid '{arg}'; valid forms: /autocompact, /autocompact on, /autocompact off, /autocompact <n>%, /autocompact <tokens>";
+    for arg in ["bogus", "0%", "101%", "-5"] {
+        assert!(
+            stdout.contains(&valid_forms.replace("{arg}", arg)),
+            "missing refusal for {arg}: {stdout}"
+        );
+    }
+    // Unknown arguments get the usage line.
+    assert!(stdout.contains("usage: /autocompact [on | off | <n>% | <tokens>]"), "{stdout}");
+    // None of it reached the model or a transcript.
+    assert!(mock.requests().is_empty(), "a command reached the model");
+    assert!(!dir.join(".tinyhand/sessions").exists(), "a command created a session");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Without a context window and without a threshold there is no limit.
+    let dir = tmpdir("autocompact-nolimit");
+    let mock = common::MockProvider::start(vec![]);
+    let config = write_config(&dir, &mock.config_json());
+    let out = run_repl(&dir, &config, &["/autocompact"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("limit: none (no context window, no threshold_tokens)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("window: none"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_autocompact_off_stops_overflow_recovery() {
+    // With the session's automatic compaction off, a context overflow is
+    // not recovered from: the provider's error stands, with no summary
+    // request and no retry.
+    let dir = tmpdir("autocompact-overflow");
+    let mock = common::MockProvider::start_with(vec![
+        common::bash_response_with_usage("c1", "echo hi", 100_000).into(),
+        common::context_overflow_status("OVERFLOW-MARKER: the maximum context length is 100000 tokens").into(),
+    ]);
+    let mut cfg = mock.config_json();
+    // The threshold stays far above the reported usage: automatic
+    // compaction never runs on its own.
+    cfg["compaction"] = json!({ "threshold_tokens": 500_000 });
+    let config = write_config(&dir, &cfg);
+
+    let out = run_repl(&dir, &config, &["/autocompact off", "task A"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("OVERFLOW-MARKER"), "{stderr}");
+    assert!(stderr.contains("provider returned HTTP 400"), "{stderr}");
+    // Exactly two requests: no summary, no retry.
+    assert_eq!(mock.requests().len(), 2, "{:?}", mock.requests());
+    let session = session_jsonl(&dir);
+    assert!(!session.with_extension("").join("compaction-0001.json").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

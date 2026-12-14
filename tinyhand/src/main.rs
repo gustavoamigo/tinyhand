@@ -225,7 +225,7 @@ fn main() {
                 }
                 // A command's line and reply never reach the transcript or
                 // the model: print the reply and apply its changes.
-                if let Some(reply) = agent::run_command(&agent.config, &mut settings, &line) {
+                if let Some(reply) = agent::run_command(&mut agent, &mut settings, &line) {
                     println!("{reply}");
                     let _ = io::stdout().flush();
                     match agent.config.resolve(Some(settings.alias())) {
@@ -237,6 +237,9 @@ fn main() {
                         }
                         Err(e) => eprintln!("tinyhand: {e}"),
                     }
+                    // The /autocompact override applies to the session's
+                    // next turn; it stays in memory only.
+                    agent.auto_compact = settings.auto_compact();
                     continue;
                 }
                 cancel.store(false, Ordering::Relaxed);

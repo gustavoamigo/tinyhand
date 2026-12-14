@@ -38,6 +38,10 @@ pub const COMPACT_FORMAT: &str = include_str!("../prompts/compaction/format.md")
 pub const COMPACT_SPLIT_FORMAT: &str = include_str!("../prompts/compaction/split_format.md");
 pub const COMPACT_PREFIX: &str = include_str!("../prompts/compaction/prefix.md");
 pub const COMPACT_SUFFIX: &str = include_str!("../prompts/compaction/suffix.md");
+/// The focus block `/compact <text>` appends after the format text: the
+/// user's text replaces `{focus}`. Only the main summary request carries
+/// it; the split request for an early part of a turn does not.
+pub const COMPACT_FOCUS: &str = include_str!("../prompts/compaction/focus.md");
 
 /// Tool output is cut in the middle above this many characters.
 pub const TOOL_OUTPUT_MAX_CHARS: usize = 40_000;
@@ -2102,13 +2106,21 @@ pub fn serialize_conversation(items: &[Message]) -> String {
     lines.join("\n\n")
 }
 
-/// The summary request content (Freehand's `prompt`).
-pub fn compaction_prompt(items: &[Message], previous: &str, split: bool) -> String {
+/// The summary request content (Freehand's `prompt`). `focus` is the
+/// user's `/compact <text>`: it is appended after the format text, with
+/// `{focus}` replaced by the user's text. Only the main summary request
+/// carries it; the split request for an early part of a turn does not.
+/// Without it the request is what automatic compaction sends.
+pub fn compaction_prompt(items: &[Message], previous: &str, split: bool, focus: Option<&str>) -> String {
     let mut result = format!("<conversation>\n{}\n</conversation>\n\n", serialize_conversation(items));
     if !previous.is_empty() {
         result += &format!("<previous-summary>\n{previous}\n</previous-summary>\n\n");
     }
     result += if split { COMPACT_SPLIT_FORMAT } else { COMPACT_FORMAT };
+    if let Some(focus) = focus {
+        result += "\n\n";
+        result += &COMPACT_FOCUS.replace("{focus}", focus);
+    }
     result
 }
 
@@ -2187,6 +2199,22 @@ pub fn prepare(items: &[Message], keep_tokens: usize) -> Option<Prepared> {
 }
 
 // ---------------------------------------------------------------------------
+// Compaction failures
+// ---------------------------------------------------------------------------
+
+/// Why a compaction changed nothing: no valid cut point, a summary that
+/// would not be smaller, or a summary request that failed or could not be
+/// written — the text says which. `/compact` replies with it.
+enum CompactFailure {
+    /// No valid cut point: the session is empty, or nothing can be cut.
+    NoCutPoint,
+    /// The summary would not be smaller than what it replaces.
+    NotSmaller,
+    /// The summary request failed, or the compaction could not be written.
+    Request(String),
+}
+
+// ---------------------------------------------------------------------------
 // Request failures
 // ---------------------------------------------------------------------------
 
@@ -2236,27 +2264,42 @@ struct SessionCommand {
     name: &'static str,
     description: &'static str,
     hint: &'static str,
-    run: fn(&Config, &mut SessionSettings, &[String]) -> String,
+    run: fn(&mut Agent, &mut SessionSettings, &[String]) -> String,
 }
 
 /// Every known session command, in the order `available_commands_update`
 /// lists them. A line is a command only when its first word is exactly one
 /// of these names; every other line goes to the model unchanged.
-const COMMANDS: &[SessionCommand] = &[SessionCommand {
-    name: "/model",
-    description: "Show or change the session's model and reasoning effort",
-    hint: "[alias [effort]]",
-    run: model_command,
-}];
+const COMMANDS: &[SessionCommand] = &[
+    SessionCommand {
+        name: "/model",
+        description: "Show or change the session's model and reasoning effort",
+        hint: "[alias [effort]]",
+        run: model_command,
+    },
+    SessionCommand {
+        name: "/compact",
+        description: "Compact the session now, whatever the threshold",
+        hint: "[focus]",
+        run: compact_command,
+    },
+    SessionCommand {
+        name: "/autocompact",
+        description: "Show or change the session's automatic compaction",
+        hint: "[on | off | <n>% | <tokens>]",
+        run: autocompact_command,
+    },
+];
 
 /// The ACP `available_commands_update` entries: every known command with
-/// its description and input hint.
+/// its description and input hint. The name carries no slash — ACP lists
+/// the command name, and the client adds the `/`.
 pub fn available_commands() -> Vec<Value> {
     COMMANDS
         .iter()
         .map(|c| {
             json!({
-                "name": c.name,
+                "name": c.name.trim_start_matches('/'),
                 "description": c.description,
                 "input": { "hint": c.hint },
             })
@@ -2275,21 +2318,21 @@ pub fn parse_command(line: &str) -> Option<(&'static str, Vec<String>)> {
     Some((command.name, words.map(String::from).collect()))
 }
 
-/// Run a session command against the session's settings and return its
-/// reply, or `None` when the line is not a command. The reply reaches the
-/// user only: it is never added to the transcript and never sent to the
-/// model. The frontend applies whatever the command changed in `settings`
-/// to the session's next request.
-pub fn run_command(config: &Config, settings: &mut SessionSettings, line: &str) -> Option<String> {
+/// Run a session command against the session's agent and settings and
+/// return its reply, or `None` when the line is not a command. The reply
+/// reaches the user only: it is never added to the transcript and never
+/// sent to the model. The frontend applies whatever the command changed in
+/// `settings` to the session's next request.
+pub fn run_command(agent: &mut Agent, settings: &mut SessionSettings, line: &str) -> Option<String> {
     let (name, args) = parse_command(line)?;
     let command = COMMANDS.iter().find(|c| c.name == name)?;
-    Some((command.run)(config, settings, &args))
+    Some((command.run)(agent, settings, &args))
 }
 
-/// A session's model and effort settings: what the session commands read
-/// and write. Each frontend keeps one per session — the CLI beside its
-/// `Agent`, the ACP frontend in its session handle — and applies them to
-/// the session's next request.
+/// A session's settings the session commands read and write: the model,
+/// the effort, and the `/autocompact` override. Each frontend keeps one
+/// per session — the CLI beside its `Agent`, the ACP frontend in its
+/// session handle — and applies them to the session's next request.
 #[derive(Clone)]
 pub struct SessionSettings {
     /// The session's model alias.
@@ -2301,6 +2344,10 @@ pub struct SessionSettings {
     /// The effort in effect: the configured value until the user changes
     /// it, and `None` exactly when there is no effort setting.
     effort: Option<String>,
+    /// The `/autocompact` override in effect, `None` while the session
+    /// follows the config. In memory only: a resume follows the config
+    /// again.
+    auto_compact: Option<AutoCompact>,
 }
 
 impl SessionSettings {
@@ -2312,6 +2359,7 @@ impl SessionSettings {
             alias: alias.to_string(),
             configured_effort: configured_effort.clone(),
             effort: configured_effort,
+            auto_compact: None,
         }
     }
 
@@ -2373,6 +2421,45 @@ impl SessionSettings {
         self.effort = Some(value.to_string());
         Ok(())
     }
+
+    /// The `/autocompact` override in effect, `None` while the session
+    /// follows the config.
+    pub fn auto_compact(&self) -> Option<AutoCompact> {
+        self.auto_compact.clone()
+    }
+
+    /// The override to change, starting from the config's defaults when
+    /// the session has no override yet.
+    fn current_auto(&mut self) -> AutoCompact {
+        self.auto_compact
+            .take()
+            .unwrap_or(AutoCompact { enabled: true, ratio: None, threshold: None })
+    }
+
+    /// Turn the session's automatic compaction on or off, in memory only.
+    pub fn set_auto_enabled(&mut self, enabled: bool) {
+        let mut over = self.current_auto();
+        over.enabled = enabled;
+        self.auto_compact = Some(over);
+    }
+
+    /// Set the session's compaction ratio and turn automatic compaction
+    /// on, in memory only.
+    pub fn set_auto_ratio(&mut self, ratio: f64) {
+        let mut over = self.current_auto();
+        over.ratio = Some(ratio);
+        over.enabled = true;
+        self.auto_compact = Some(over);
+    }
+
+    /// Set the session's threshold_tokens and turn automatic compaction
+    /// on, in memory only.
+    pub fn set_auto_threshold(&mut self, tokens: u64) {
+        let mut over = self.current_auto();
+        over.threshold = Some(tokens);
+        over.enabled = true;
+        self.auto_compact = Some(over);
+    }
 }
 
 /// The effort values a model takes: `low`, `medium`, `high`, plus the
@@ -2395,7 +2482,8 @@ pub fn effort_values(configured: Option<&str>) -> Vec<String> {
 /// to the new model's configured value; with an effort value, the effort
 /// alone. An unknown alias or a value the model does not take is refused
 /// with the valid ones; unknown arguments get the usage line.
-fn model_command(config: &Config, settings: &mut SessionSettings, args: &[String]) -> String {
+fn model_command(agent: &mut Agent, settings: &mut SessionSettings, args: &[String]) -> String {
+    let config = &agent.config;
     let efforts = settings
         .configured_effort()
         .map(|_| settings.effort_values().join(", "));
@@ -2476,6 +2564,117 @@ fn alias_list(config: &Config) -> String {
     }
 }
 
+/// `/compact`: compact the session now, whatever the threshold, with the
+/// same compaction automatic compaction runs (§10). The text after the
+/// command is the summary's focus: the main summary request carries it.
+/// The reply names the size before and after, or why nothing changed.
+fn compact_command(agent: &mut Agent, _settings: &mut SessionSettings, args: &[String]) -> String {
+    let focus = if args.is_empty() { None } else { Some(args.join(" ")) };
+    match agent.compact_now(focus.as_deref()) {
+        Ok((before, after)) => format!("compacted: {before} -> {after} tokens"),
+        Err(CompactFailure::NoCutPoint) => "nothing changed: no valid cut point".to_string(),
+        Err(CompactFailure::NotSmaller) => "nothing changed: the summary would not be smaller".to_string(),
+        Err(CompactFailure::Request(e)) => format!("nothing changed: {e}"),
+    }
+}
+
+/// `/autocompact`: with no argument, the session's automatic-compaction
+/// state — whether it is on, the limit, and the values the limit is worked
+/// out from; `on`/`off` turn it; `<n>%` sets the ratio and `<tokens>` sets
+/// threshold_tokens, both turning it on. The override is in memory only: a
+/// resume follows the config again. Invalid values are refused with the
+/// valid forms.
+fn autocompact_command(agent: &mut Agent, settings: &mut SessionSettings, args: &[String]) -> String {
+    match args.len() {
+        0 => autocompact_status(agent, settings),
+        1 => {
+            let arg = args[0].as_str();
+            match arg {
+                "on" => {
+                    settings.set_auto_enabled(true);
+                    autocompact_status(agent, settings)
+                }
+                "off" => {
+                    settings.set_auto_enabled(false);
+                    autocompact_status(agent, settings)
+                }
+                other => {
+                    if let Some(pct) = other.strip_suffix('%') {
+                        match pct.parse::<f64>() {
+                            Ok(r) if r > 0.0 && r <= 100.0 => {
+                                settings.set_auto_ratio(r / 100.0);
+                                autocompact_status(agent, settings)
+                            }
+                            _ => invalid_autocompact(other),
+                        }
+                    } else {
+                        match arg.parse::<u64>() {
+                            Ok(tokens) => {
+                                settings.set_auto_threshold(tokens);
+                                autocompact_status(agent, settings)
+                            }
+                            Err(_) => invalid_autocompact(other),
+                        }
+                    }
+                }
+            }
+        }
+        _ => "usage: /autocompact [on | off | <n>% | <tokens>]".to_string(),
+    }
+}
+
+/// The refusal for an argument that is none of the valid forms: it names
+/// them.
+fn invalid_autocompact(arg: &str) -> String {
+    format!(
+        "invalid '{arg}'; valid forms: /autocompact, /autocompact on, /autocompact off, \
+         /autocompact <n>%, /autocompact <tokens>"
+    )
+}
+
+/// The `/autocompact` status: whether automatic compaction is on, the
+/// limit, and the values the limit is worked out from — window, reserve,
+/// ratio, threshold_tokens. The session's override sits on top of the
+/// config; the values shown are the ones in effect.
+fn autocompact_status(agent: &Agent, settings: &SessionSettings) -> String {
+    let comp = agent.config.compaction.as_ref();
+    let over = settings.auto_compact();
+    let enabled = over
+        .as_ref()
+        .map_or_else(|| comp.and_then(|c| c.enabled).unwrap_or(true), |o| o.enabled);
+    let reserve = comp.and_then(|c| c.reserve_tokens).unwrap_or(16384);
+    let ratio = over
+        .as_ref()
+        .and_then(|o| o.ratio)
+        .or_else(|| comp.and_then(|c| c.threshold_ratio))
+        .unwrap_or(0.85);
+    let threshold = over
+        .as_ref()
+        .and_then(|o| o.threshold)
+        .or_else(|| comp.and_then(|c| c.threshold_tokens));
+    let limit = Agent::compaction_limit(agent.model.context_window, reserve, ratio, threshold);
+    let mut lines = vec![format!(
+        "automatic compaction: {}",
+        if enabled { "on" } else { "off" }
+    )];
+    lines.push(match limit {
+        Some(limit) => format!("limit: {limit} tokens"),
+        None => "limit: none (no context window, no threshold_tokens)".to_string(),
+    });
+    lines.push(format!(
+        "window: {}, reserve: {reserve}, ratio: {ratio}, threshold_tokens: {}",
+        agent
+            .model
+            .context_window
+            .map(|w| w.to_string())
+            .unwrap_or_else(|| "none".to_string()),
+        threshold
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "none".to_string()),
+    ));
+    lines.join("\n")
+}
+
 // ---------------------------------------------------------------------------
 // The agent loop
 // ---------------------------------------------------------------------------
@@ -2490,6 +2689,17 @@ pub trait Frontend {
     fn ask_user(&mut self, _question: &str) -> Option<String> {
         None
     }
+}
+
+/// The automatic-compaction override `/autocompact` sets for one session,
+/// in memory only: whether automatic compaction is on, and the ratio and
+/// threshold_tokens it sets (`None` keeps the config's value). A resume
+/// follows the config again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoCompact {
+    pub enabled: bool,
+    pub ratio: Option<f64>,
+    pub threshold: Option<u64>,
 }
 
 pub struct Agent {
@@ -2518,6 +2728,10 @@ pub struct Agent {
     /// provider that reports none) and right after a compaction, until the
     /// next response.
     last_usage: Option<(u64, usize)>,
+    /// The session's `/autocompact` override, in memory only; `None`
+    /// follows the config (`compaction.enabled`, `threshold_ratio`,
+    /// `threshold_tokens`).
+    pub auto_compact: Option<AutoCompact>,
     cancel: Arc<AtomicBool>,
     child_slot: Arc<Mutex<Option<ChildPid>>>,
     bash_calls: usize,
@@ -2537,6 +2751,7 @@ impl Agent {
             session_start_text: None,
             session_env: Vec::new(),
             last_usage: None,
+            auto_compact: None,
             cancel: Arc::new(AtomicBool::new(false)),
             child_slot: Arc::new(Mutex::new(None)),
             bash_calls: 0,
@@ -2793,8 +3008,8 @@ impl Agent {
             let parsed = match self.request_turn(&messages) {
                 Ok(parsed) => parsed,
                 Err(failure) if failure.overflow && self.compaction_enabled() => {
-                    match self.compact(&messages) {
-                        Some(replaced) => {
+                    match self.compact_messages(&messages, None) {
+                        Ok(replaced) => {
                             messages = replaced;
                             self.last_usage = None;
                             match self.request_turn(&messages) {
@@ -2807,7 +3022,7 @@ impl Agent {
                         }
                         // Compaction cannot produce a smaller context: the
                         // original error stands.
-                        None => return Err(failure.message),
+                        Err(_) => return Err(failure.message),
                     }
                 }
                 Err(failure) => return Err(failure.message),
@@ -2986,8 +3201,13 @@ impl Agent {
         }
     }
 
-    /// Whether automatic compaction is on (the default).
+    /// Whether automatic compaction is on: the session's `/autocompact`
+    /// override when it has one, otherwise `compaction.enabled` (the
+    /// default). Overflow recovery follows it, as it follows the config.
     fn compaction_enabled(&self) -> bool {
+        if let Some(over) = &self.auto_compact {
+            return over.enabled;
+        }
         self.config.compaction.as_ref().and_then(|c| c.enabled).unwrap_or(true)
     }
 
@@ -3066,22 +3286,28 @@ impl Agent {
             return None;
         }
         let comp = self.config.compaction.as_ref();
+        let over = self.auto_compact.as_ref();
         let reserve = comp.and_then(|c| c.reserve_tokens).unwrap_or(16384);
-        let ratio = comp.and_then(|c| c.threshold_ratio).unwrap_or(0.85);
-        let threshold = comp.and_then(|c| c.threshold_tokens);
+        let ratio = over
+            .and_then(|o| o.ratio)
+            .or_else(|| comp.and_then(|c| c.threshold_ratio))
+            .unwrap_or(0.85);
+        let threshold = over.and_then(|o| o.threshold).or_else(|| comp.and_then(|c| c.threshold_tokens));
         let limit = Self::compaction_limit(self.model.context_window, reserve, ratio, threshold)?;
         if self.context_estimate(messages) <= limit {
             return None;
         }
-        self.compact(messages)
+        self.compact_messages(messages, None).ok()
     }
 
     /// The compaction work itself: summarize the older part, keep the rest
     /// verbatim, archive the original transcript and rewrite the session.
-    /// `None` when a summary request fails (a summary request that
-    /// overflows is not retried) or the result would not be smaller.
-    fn compact(&self, messages: &[Message]) -> Option<Vec<Message>> {
-        let (system, items) = messages.split_first()?;
+    /// `focus` is the user's `/compact <text>`: the main summary request
+    /// carries it, the split request does not. The error says why nothing
+    /// changed: a failed summary request (which is not retried, an overflow
+    /// included) or a result that would not be smaller.
+    fn compact_messages(&self, messages: &[Message], focus: Option<&str>) -> Result<Vec<Message>, CompactFailure> {
+        let (system, items) = messages.split_first().ok_or(CompactFailure::NoCutPoint)?;
         let keep_recent = self.config.compaction.as_ref().and_then(|c| c.keep_recent_tokens).unwrap_or(20000);
         let keep_context = self.config.compaction.as_ref().and_then(|c| c.keep_context).unwrap_or(true);
         // The context block: the first user message's text from its start
@@ -3110,7 +3336,7 @@ impl Agent {
         } else {
             (None, items.to_vec())
         };
-        let prepared = prepare(&work_items, keep_recent as usize)?;
+        let prepared = prepare(&work_items, keep_recent as usize).ok_or(CompactFailure::NoCutPoint)?;
         // Summarize the older part; the retained messages stay verbatim.
         let mut parts: Vec<String> = Vec::new();
         let tasks: Vec<(Vec<Message>, String, bool)> = vec![
@@ -3127,22 +3353,33 @@ impl Agent {
             if msgs.is_empty() && previous.is_empty() {
                 continue;
             }
-            let content = compaction_prompt(&msgs, &previous, split);
+            // Only the main summary request carries the user's focus; the
+            // split request for an early part of a turn does not.
+            let content = compaction_prompt(&msgs, &previous, split, if split { None } else { focus });
             let req = vec![Message::system(COMPACT_SYSTEM), Message::user(content)];
             let cap = match self.summary_cap(&req) {
                 Some(c) => c,
-                None => return None, // not enough context space to generate a summary
+                // Not enough context space to generate a summary.
+                None => {
+                    return Err(CompactFailure::Request(
+                        "the context window leaves no room for a summary request".into(),
+                    ))
+                }
             };
             let parsed = match self.request_turn_with_cap(&req, cap) {
                 Ok(p) => p,
-                Err(_) => return None, // keep the error out of model context
+                // Keep the error out of model context; the reply names it.
+                Err(e) => return Err(CompactFailure::Request(format!("the summary request failed: {}", e.message))),
             };
-            if parsed.cut_off || !parsed.calls.is_empty() {
-                return None;
+            if parsed.cut_off {
+                return Err(CompactFailure::Request("the summary request was cut off".into()));
+            }
+            if !parsed.calls.is_empty() {
+                return Err(CompactFailure::Request("the summary request returned tool calls".into()));
             }
             let text = parsed.text.unwrap_or_default();
             if text.trim().is_empty() {
-                return None;
+                return Err(CompactFailure::Request("the summary request returned no text".into()));
             }
             parts.push(format!(
                 "{}{}",
@@ -3152,7 +3389,7 @@ impl Agent {
         }
         let summary = parts.join("\n\n");
         if summary.is_empty() {
-            return None;
+            return Err(CompactFailure::Request("the summary request returned no text".into()));
         }
         // The head message: the context block (when kept), then "\n\n", then
         // the prefix, the summary and the suffix. No other text is added.
@@ -3166,7 +3403,7 @@ impl Agent {
         if estimate(&serde_json::to_value(&replacement[1..]).unwrap())
             >= estimate(&serde_json::to_value(items).unwrap())
         {
-            return None; // the summary would not reduce the context
+            return Err(CompactFailure::NotSmaller); // the summary would not reduce the context
         }
         // Archive the original transcript next to the session file, then
         // rewrite it with the summary in place.
@@ -3180,12 +3417,27 @@ impl Agent {
         if std::fs::write(&archive, serde_json::to_string_pretty(&Value::Array(
             items.iter().map(|m| serde_json::to_value(m).unwrap()).collect::<Vec<_>>(),
         )).unwrap()).is_err() {
-            return None;
+            return Err(CompactFailure::Request("the compaction archive could not be written".into()));
         }
         if write_context(&self.session_path, &replacement).is_err() {
-            return None;
+            return Err(CompactFailure::Request("the session file could not be rewritten".into()));
         }
-        Some(replacement)
+        Ok(replacement)
+    }
+
+    /// `/compact`: compact the session now, whatever the threshold — the
+    /// same compaction automatic compaction runs (§10). `focus` is the
+    /// user's text after the command. Returns the context size before and
+    /// after, or the failure that changed nothing.
+    fn compact_now(&mut self, focus: Option<&str>) -> Result<(u64, u64), CompactFailure> {
+        let messages = load_context(&self.session_path);
+        let before = self.full_estimate(&messages);
+        let replacement = self.compact_messages(&messages, focus)?;
+        let after = self.full_estimate(&replacement);
+        // The replaced context has no usage baseline until the next
+        // response reports one.
+        self.last_usage = None;
+        Ok((before, after))
     }
 
     /// Cap on a summary request: the configured output cap, or 16384, never
@@ -3336,9 +3588,23 @@ mod tests {
     fn available_commands_lists_every_known_command() {
         let cmds = available_commands();
         assert_eq!(cmds.len(), COMMANDS.len());
-        let model = cmds.iter().find(|c| c["name"] == "/model").expect("/model listed");
+        // ACP lists the name without the slash; the client adds it.
+        let model = cmds.iter().find(|c| c["name"] == "model").expect("model listed");
         assert!(model["description"].as_str().unwrap().contains("model"), "{model}");
         assert!(model["input"]["hint"].as_str().is_some(), "{model}");
+        let compact = cmds.iter().find(|c| c["name"] == "compact").expect("compact listed");
+        assert!(
+        compact["description"].as_str().unwrap().to_lowercase().contains("compact"),
+        "{compact}"
+    );
+        assert!(compact["input"]["hint"].as_str().is_some(), "{compact}");
+        let auto = cmds.iter().find(|c| c["name"] == "autocompact").expect("autocompact listed");
+        assert!(auto["description"].as_str().unwrap().contains("compaction"), "{auto}");
+        assert!(auto["input"]["hint"].as_str().is_some(), "{auto}");
+        // No name carries the slash.
+        for c in &cmds {
+            assert!(!c["name"].as_str().unwrap().starts_with('/'), "{c}");
+        }
     }
 
     #[test]
@@ -3364,39 +3630,50 @@ mod tests {
         assert!(settings.switch_model(&config, "nope").is_err());
     }
 
+    /// An agent for the session-command tests: the command config's model
+    /// resolved, with a session path that never gets written.
+    fn command_agent(config: &Config) -> Agent {
+        let model = config.resolve(Some("q")).unwrap();
+        let dir = std::env::temp_dir().join(format!("th-cmdagent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Agent::new(config.clone(), model, dir.join("ctx.jsonl"), dir)
+    }
+
     #[test]
     fn model_command_replies_switches_and_refuses() {
         let config = command_config();
+        let mut agent = command_agent(&config);
         let mut settings = SessionSettings::new(&config, "q");
         // No argument: the status with model, effort and aliases.
-        let reply = run_command(&config, &mut settings, "/model").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model").unwrap();
         assert_eq!(reply, "model: q (q-model)\neffort: xhigh\naliases: plain, q");
         // An effort value alone sets the effort.
-        let reply = run_command(&config, &mut settings, "/model low").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model low").unwrap();
         assert!(reply.contains("effort: low"), "{reply}");
         assert_eq!(settings.effort(), Some("low"));
         // An alias switches and resets the effort to the configured value.
-        let reply = run_command(&config, &mut settings, "/model plain").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model plain").unwrap();
         assert!(reply.contains("model: plain (plain-model)"), "{reply}");
         assert!(reply.contains("effort: none"), "{reply}");
         // Alias plus effort switches and sets it.
         let mut settings = SessionSettings::new(&config, "plain");
-        let reply = run_command(&config, &mut settings, "/model q medium").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model q medium").unwrap();
         assert!(reply.contains("model: q (q-model)"), "{reply}");
         assert!(reply.contains("effort: medium"), "{reply}");
         // Refusals name the valid ones.
-        let reply = run_command(&config, &mut settings, "/model bogus").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model bogus").unwrap();
         assert!(reply.contains("unknown model 'bogus'"), "{reply}");
         assert!(reply.contains("valid models: plain, q"), "{reply}");
         assert!(reply.contains("valid efforts: low, medium, high, xhigh"), "{reply}");
         // A model without an effort setting takes no effort with it.
-        let reply = run_command(&config, &mut settings, "/model plain low").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model plain low").unwrap();
         assert_eq!(reply, "model 'plain' sets no reasoning effort");
         // Unknown arguments get a one-line usage reply, not an error.
-        let reply = run_command(&config, &mut settings, "/model q low extra").unwrap();
+        let reply = run_command(&mut agent, &mut settings, "/model q low extra").unwrap();
         assert_eq!(reply, "usage: /model [alias [effort]]");
         // A non-command line is not a command.
-        assert!(run_command(&config, &mut settings, "/etc/hosts is wrong").is_none());
+        assert!(run_command(&mut agent, &mut settings, "/etc/hosts is wrong").is_none());
     }
 
     #[test]
@@ -4367,12 +4644,116 @@ mod tests {
         assert!(s.contains("[Tool result]: "), "{s}");
         assert!(s.contains("[... 3000 more characters truncated]"), "{s}");
         // The summary prompt wraps the conversation and ends with FORMAT.
-        let p = compaction_prompt(&items, "", false);
+        let p = compaction_prompt(&items, "", false, None);
         assert!(p.starts_with("<conversation>\n"), "{p}");
         assert!(p.ends_with(COMPACT_FORMAT), "{p}");
-        let p = compaction_prompt(&items, "prev", true);
+        let p = compaction_prompt(&items, "prev", true, None);
         assert!(p.contains("<previous-summary>\nprev\n</previous-summary>"), "{p}");
         assert!(p.ends_with(COMPACT_SPLIT_FORMAT), "{p}");
+    }
+
+    #[test]
+    fn compaction_prompt_focus_appends_the_focus_file() {
+        let items = vec![Message::user("hello"), Message::assistant(Some("hi".to_string()), None)];
+        // Without focus the request is what automatic compaction sends:
+        // it ends with the format text and carries no focus block.
+        let plain = compaction_prompt(&items, "", false, None);
+        assert!(plain.ends_with(COMPACT_FORMAT), "{plain}");
+        assert!(!plain.contains("<focus>"), "{plain}");
+        // With focus the file's text is appended after the format text,
+        // with {focus} replaced by the user's text — exactly.
+        let focus = "keep src/main.rs in full detail";
+        let focused = compaction_prompt(&items, "", false, Some(focus));
+        let block = COMPACT_FOCUS.replace("{focus}", focus);
+        assert_eq!(focused, format!("{plain}\n\n{block}"));
+        assert_eq!(
+            block,
+            "<focus>\nkeep src/main.rs in full detail\n</focus>\n\
+             The user asked for this checkpoint to focus on the above. Keep \
+             everything it names in full detail, with exact paths, names and \
+             values; summarize the rest more briefly."
+        );
+    }
+
+    #[test]
+    fn autocompact_status_reports_the_override_over_the_config() {
+        // The status shows the values in effect: the config's when the
+        // session has no override, the override's on top of the config.
+        let config: Config = serde_json::from_str(
+            r#"{
+              "default_model": "q",
+              "providers": { "local": { "wire": "openai", "url": "http://127.0.0.1:9/v1" } },
+              "models": { "q": { "provider": "local", "id": "q-model", "context_window": 262144 } }
+            }"#,
+        )
+        .unwrap();
+        let agent = command_agent(&config);
+        let mut settings = SessionSettings::new(&config, "q");
+        // No override: on, the config's defaults, the limit they work out.
+        let status = autocompact_status(&agent, &settings);
+        assert_eq!(
+            status,
+            "automatic compaction: on\nlimit: 222822 tokens\nwindow: 262144, reserve: 16384, ratio: 0.85, threshold_tokens: none"
+        );
+        // The override's ratio and threshold sit on top of the config.
+        settings.set_auto_ratio(0.5);
+        let status = autocompact_status(&agent, &settings);
+        assert!(status.contains("automatic compaction: on"), "{status}");
+        assert!(status.contains("limit: 131072 tokens"), "{status}");
+        assert!(status.contains("ratio: 0.5"), "{status}");
+        settings.set_auto_threshold(20_000);
+        let status = autocompact_status(&agent, &settings);
+        assert!(status.contains("limit: 20000 tokens"), "{status}");
+        assert!(status.contains("threshold_tokens: 20000"), "{status}");
+        // off turns it off; the limit line stays.
+        settings.set_auto_enabled(false);
+        let status = autocompact_status(&agent, &settings);
+        assert!(status.starts_with("automatic compaction: off\n"), "{status}");
+        assert!(status.contains("limit: 20000 tokens"), "{status}");
+        // No window and no threshold: no limit at all.
+        let plain: Config = serde_json::from_str(
+            r#"{
+              "default_model": "q",
+              "providers": { "local": { "wire": "openai", "url": "http://127.0.0.1:9/v1" } },
+              "models": { "q": { "provider": "local", "id": "q-model" } }
+            }"#,
+        )
+        .unwrap();
+        let agent = command_agent(&plain);
+        let settings = SessionSettings::new(&plain, "q");
+        let status = autocompact_status(&agent, &settings);
+        assert!(status.contains("limit: none (no context window, no threshold_tokens)"), "{status}");
+        assert!(status.contains("window: none"), "{status}");
+    }
+
+    #[test]
+    fn auto_compact_override_decides_the_trigger() {
+        // The config's limit is low (ratio 0.1, threshold 1000); the
+        // override's is high (ratio 0.9, threshold 100000). A context
+        // between the two limits: the override decides, so nothing is
+        // compacted. With the override off, nothing is compacted either.
+        let config: Config = serde_json::from_str(
+            r#"{
+              "default_model": "q",
+              "providers": { "local": { "wire": "openai", "url": "http://127.0.0.1:9/v1" } },
+              "models": { "q": { "provider": "local", "id": "q-model", "context_window": 32768 } },
+              "compaction": { "threshold_ratio": 0.1, "threshold_tokens": 1000, "estimate": "chars" }
+            }"#,
+        )
+        .unwrap();
+        let mut agent = command_agent(&config);
+        let messages = vec![Message::system("sys"), Message::user("x".repeat(50_000))];
+        let est = agent.full_estimate(&messages);
+        let config_limit = Agent::compaction_limit(Some(32_768), 16_384, 0.1, Some(1_000)).unwrap();
+        let override_limit = Agent::compaction_limit(Some(32_768), 16_384, 0.9, Some(100_000)).unwrap();
+        // The test's own precondition: the context sits between the limits.
+        assert!(est > config_limit && est <= override_limit, "est {est}");
+        agent.auto_compact = Some(AutoCompact { enabled: true, ratio: Some(0.9), threshold: Some(100_000) });
+        assert!(agent.maybe_compact(&messages).is_none(), "the override's limit must decide");
+        // The override off: automatic compaction is off, whatever the size.
+        agent.auto_compact = Some(AutoCompact { enabled: false, ratio: None, threshold: None });
+        assert!(!agent.compaction_enabled());
+        assert!(agent.maybe_compact(&messages).is_none());
     }
 
     #[test]
