@@ -20,8 +20,9 @@ toad acp --title tinyhand "tinyhand --acp" .
 ```
 
 Toad starts the command with the project folder as its working directory and
-talks ACP to it over stdin and stdout. tinyhand reads its usual config; set
-`TINYHAND_CONFIG` before the command to pick another. Toad's bundled agent
+talks ACP to it over stdin and stdout. tinyhand uses your config (see
+[Before you start](../README.md#before-you-start)); to use another, add
+`--config <path>` inside the quoted command. Toad's bundled agent
 list cannot be extended from outside, so `toad acp` is the way in.
 
 ## What works and what doesn't

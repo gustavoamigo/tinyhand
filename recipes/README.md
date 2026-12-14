@@ -9,6 +9,44 @@ private config (`~/.config/tinyhand/config.json`), which is loaded first as
 the base. Each recipe's README says whether it relies on the private config
 for a model or a key, or carries everything itself.
 
+## Before you start
+
+Every recipe needs tinyhand built and a model configured.
+
+1. Build tinyhand and put it on your `PATH`:
+
+   ```bash
+   cargo build --release
+   cp target/release/tinyhand ~/.local/bin/
+   ```
+
+2. Configure a model in `~/.config/tinyhand/config.json`. This is your
+   private config: it holds your providers, models and keys, and every recipe
+   layers on it. For example, one hosted and one local model:
+
+   ```json
+   {
+     "default_model": "sonnet",
+     "providers": {
+       "anthropic": {"wire": "anthropic", "url": "https://api.anthropic.com/v1/messages", "api_key_env": "ANTHROPIC_API_KEY"},
+       "local": {"wire": "openai", "url": "http://127.0.0.1:8080/v1/chat/completions"}
+     },
+     "models": {
+       "sonnet": {"provider": "anthropic", "id": "claude-sonnet-4-6"},
+       "local": {"provider": "local", "id": "<the id your server reports>", "context_window": 131072}
+     }
+   }
+   ```
+
+   A key can also sit in the file as `"api_key"`; tinyhand then requires
+   `chmod 600` on it. [SPEC.md §4](../SPEC.md#4-configuration-configrs) lists
+   every setting.
+
+3. Check it: `tinyhand "say hello"`.
+
+4. tinyhand keeps its sessions in the project's `.tinyhand/sessions/`. Add
+   `.tinyhand/` to the project's `.gitignore` so they stay out of commits.
+
 Recipes use only what [SPEC.md](../SPEC.md) documents. The core never reads
 this folder. When a recipe needs something the core lacks, that is a core
 change of its own.
