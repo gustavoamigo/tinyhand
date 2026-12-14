@@ -1,13 +1,42 @@
 //! tinyhand — minimalist headless coding agent harness.
 //!
+//! `USAGE` below is the text `--help` prints. This comment summarises the
+//! same interface for `cargo doc`; they live together so they do not drift.
+//!
 //! ```text
-//! tinyhand "<prompt>"                       Single-shot CLI mode
-//! tinyhand -m <model> "<prompt>"            Select a configured model alias
-//! tinyhand --session <path> "<prompt>"      Resume or target a context.jsonl
-//! tinyhand                                 Interactive CLI mode (stdin loop)
-//! tinyhand --acp                            ACP v1 agent over stdin/stdout
-//! tinyhand __exec --cwd <dir> -- <cmd>      Internal sandboxed self-re-exec
+//! tinyhand "<prompt>"                     Single-shot CLI mode
+//! tinyhand                                Interactive CLI mode (stdin loop)
+//! tinyhand --acp                          ACP v1 agent over stdin/stdout
+//! tinyhand -m <alias> "<prompt>"          Pick a configured model alias
+//! tinyhand --session <path> "<prompt>"    Resume or target a context.jsonl
+//! tinyhand --config <path> "<prompt>"     Use this config file for the run
+//! tinyhand --trust [path]                 Trust a folder's project session script
+//! tinyhand -h, --help                     Print USAGE and exit
+//! tinyhand -V, --version                  Print the version and exit
+//! tinyhand __exec --cwd <dir> -- <cmd>    Internal self-re-exec
 //! ```
+
+const USAGE: &str = r#"tinyhand — minimalist headless coding agent
+
+Usage:
+  tinyhand "<prompt>"       Run one prompt and exit
+  tinyhand                  Interactive mode: one turn per stdin line
+  tinyhand --acp            ACP v1 agent over stdin/stdout
+
+Options:
+  -m, --model <alias>       Use a configured model alias
+  --session <path>          Resume or target a session context.jsonl
+  --config <path>           Use this config file for the run
+  --trust [path]            Trust a folder's project session script
+  --untrust [path]          Remove a folder's trust
+  -h, --help                Print this help and exit
+  -V, --version             Print the version and exit
+
+Environment:
+  TINYHAND_CONFIG           Config file to use, like --config
+  TINYHAND_SANDBOX=1        Run the bash tool in the sandbox
+  TINYHAND_NET=0            Block network for sandboxed commands
+"#;
 
 mod acp;
 mod agent;
@@ -54,6 +83,17 @@ fn main() {
         }
         let command = command.unwrap_or_default();
         sandbox::run_exec(&cwd, session_dir.as_deref(), &command);
+    }
+
+    // -h/--help and -V/--version print and exit before any config, session
+    // or request. __exec is matched above, so a -h after its -- stays a word.
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{USAGE}");
+        return;
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("tinyhand {}", env!("CARGO_PKG_VERSION"));
+        return;
     }
 
     if args.iter().any(|a| a == "--acp") {

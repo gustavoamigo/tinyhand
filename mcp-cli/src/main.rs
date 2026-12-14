@@ -1,16 +1,37 @@
 //! mcp-cli — LLM-ergonomic CLI for MCP servers (companion to tinyhand).
 //!
+//! `USAGE` below is the text `--help` prints. This comment summarises the
+//! same interface for `cargo doc`; they live together so they do not drift.
+//!
 //! ```text
 //! mcp-cli                              List configured servers and tool names
 //! mcp-cli info <server> <tool>         Print tool description and JSON Schema
 //! mcp-cli grep <pattern>               Search tool names/descriptions across servers
 //! mcp-cli call <server> <tool> [json]  Execute tool (JSON from stdin if omitted)
+//! mcp-cli -h, --help                   Print USAGE and exit
+//! mcp-cli -V, --version                Print the version and exit
 //! mcp-cli __daemon <server>            Internal: lazy stdio daemon (Unix socket)
 //! ```
 //!
 //! stdio servers are amortized behind a per-server background daemon
 //! listening on `/tmp/mcp-cli-<hash>.sock` with a 60-second idle timeout.
 //! Streamable HTTP servers are also served through the daemon.
+
+const USAGE: &str = r#"mcp-cli — LLM-ergonomic CLI for MCP servers
+
+Usage:
+  mcp-cli                              List configured servers and tool names
+  mcp-cli info <server> <tool>         Print tool description and JSON Schema
+  mcp-cli grep <pattern>               Search tool names/descriptions across servers
+  mcp-cli call <server> <tool> [json]  Execute tool (JSON from stdin if omitted)
+
+Options:
+  -h, --help                           Print this help and exit
+  -V, --version                        Print the version and exit
+
+Environment:
+  MCP_CONFIG_PATH                      Config file to read servers from
+"#;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -625,6 +646,17 @@ fn main() {
     if args.first().map(String::as_str) == Some("__daemon") {
         let server = args.get(1).cloned().unwrap_or_default();
         daemon_main(&server);
+    }
+
+    // -h/--help and -V/--version print and exit before any config is
+    // loaded. __daemon is matched above, so it is never affected.
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{USAGE}");
+        return;
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("mcp-cli {}", env!("CARGO_PKG_VERSION"));
+        return;
     }
 
     let servers = match load_servers() {

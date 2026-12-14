@@ -262,3 +262,36 @@ fn unknown_server_is_reported() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown server 'ghost'"));
 }
+
+#[test]
+fn help_and_version_flags_print_and_exit_zero() {
+    // --help/-h print the usage and -V/--version print the version. Both exit
+    // 0 before any config is loaded, so they need no server and no config.
+    for flag in ["--help", "-h"] {
+        let out = Command::new(mcp_cli_bin())
+            .arg(flag)
+            .env_remove("MCP_CONFIG_PATH")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage"), "{flag}: {stdout}");
+        // Its own commands are listed; the internal daemon is not.
+        for cmd in ["mcp-cli info", "mcp-cli grep", "mcp-cli call"] {
+            assert!(stdout.contains(cmd), "{flag} usage missing {cmd}: {stdout}");
+        }
+        assert!(!stdout.contains("__daemon"), "{flag} usage lists __daemon: {stdout}");
+    }
+    let expected = format!("mcp-cli {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let out = Command::new(mcp_cli_bin())
+            .arg(flag)
+            .env_remove("MCP_CONFIG_PATH")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{flag}");
+    }
+}

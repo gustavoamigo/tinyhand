@@ -119,9 +119,16 @@ tinyhand                                 # interactive REPL (stdin loop)
 tinyhand --acp                            # ACP v1 agent over stdin/stdout
 tinyhand --trust [path]                   # trust the folder's project session script (§13)
 tinyhand --untrust [path]                 # remove that trust
+tinyhand -h, --help                       # print the usage and exit
+tinyhand -V, --version                    # print the version and exit
 tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
 ```
 
+* **Help and version:** `-h`/`--help` prints a short usage text and exits
+  0. `-V`/`--version` prints `tinyhand <version>` and exits 0. Both are
+  recognised anywhere in the arguments. They load no config, create no
+  session and send no request. The usage text is the `USAGE` constant in
+  `main.rs`, kept beside the module doc comment so the two do not drift.
 * **Config and model:** tinyhand loads a config (§4). A load error, or a
   model alias it cannot resolve, fails the process. It prints
   `tinyhand: <error>` on stderr and exits 1. `-m`/`--model` beats
@@ -161,8 +168,10 @@ tinyhand __exec --cwd <dir> -- <cmd>      # internal self-re-exec target (§14)
   `Run this folder's session script? [y/N]`. `y`/`yes` saves the trust and
   runs the script. Anything else skips it. With no terminal it never asks.
   Under ACP it never asks.
-* **`__exec`:** the internal sandboxed self-re-exec target (§14). It never
-  loads a config or runs an agent.
+* **`__exec`:** the internal sandboxed self-re-exec target (§14). It is
+  matched before the help and version flags. It never loads a config or runs
+  an agent. A `-h` or `--help` after its `--` is an ordinary word of the
+  command.
 
 ## 4. Configuration (`config.rs`)
 
@@ -849,9 +858,14 @@ mcp-cli                              # list configured servers and tool names
 mcp-cli info <server> <tool>         # tool description + JSON Schema
 mcp-cli grep <pattern>               # search tool names/descriptions across servers
 mcp-cli call <server> <tool> [json]  # execute tool (JSON from stdin if omitted)
+mcp-cli -h, --help                   # print the usage and exit
+mcp-cli -V, --version                # print the version and exit
 mcp-cli __daemon <server>            # internal: lazy stdio daemon
 ```
 
+* **Help and version:** `-h`/`--help` prints the usage, listing the
+  commands, and `-V`/`--version` prints `mcp-cli <version>`. Both exit 0
+  before any config is loaded.
 * **Config search:** `$MCP_CONFIG_PATH` (set and non-empty), then
   `./mcp_servers.json`, then `~/.config/mcp/mcp_servers.json`. This is the
   same search the first message's mcp-cli line follows (§6). The file maps
