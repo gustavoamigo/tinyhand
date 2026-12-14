@@ -79,20 +79,6 @@ TINYHAND_SANDBOX=1 recipes/sandbox/bin/tinyhand-overlay <name> \
 Commands are sandboxed, git commits under your identity, and the commits
 arrive as branch `tinyhand/<name>`.
 
-### In Toad
-
-Pass the same command, with `--acp`, to [Toad](../toad/):
-
-```bash
-cd <repo>
-toad acp --title tinyhand \
-  "TINYHAND_SANDBOX=1 recipes/sandbox/bin/tinyhand-overlay <name> --config recipes/sandbox/config.json --acp" .
-```
-
-Toad starts the command in the project folder, which is where the launcher
-looks for the repository. One Toad window is one tinyhand process, so its
-sessions share the `<name>` layer.
-
 ## Tested
 
 On Fedora 43, kernel 7.2:
@@ -105,7 +91,3 @@ On Fedora 43, kernel 7.2:
   run, stdin, exit codes and SIGTERM forwarding with a stand-in program.
 * Both together: one sandboxed tinyhand session through the overlay whose
   commit arrived as the branch while the real repository stayed unchanged.
-* In Toad 0.6.20, the "Both together" command over ACP: the commit carried
-  the identity `session.sh` copied, `HOME` was the private home,
-  reading the real `~/.gitconfig` was denied, and the commit arrived as branch
-  `tinyhand/<name>` while the real repository's files stayed unchanged.
