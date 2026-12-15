@@ -105,7 +105,7 @@ Common keys:
 * `compaction.estimate` is `"usage"` or `"chars"`. `"usage"` measures with
   the provider-reported sizes; `"chars"` is the pure character estimate.
 
-Environment overrides: `TINYHAND_MODEL`, `TINYHAND_SHELL`, `TINYHAND_SANDBOX`,
+Environment overrides: `TINYHAND_MODEL`, `TINYHAND_SHELL` (bash runs with `--noprofile --norc`; other shells with `-c`), `TINYHAND_SANDBOX`,
 `TINYHAND_NET`.
 
 A project session script is `.tinyhand/session.sh` in a folder, or the file

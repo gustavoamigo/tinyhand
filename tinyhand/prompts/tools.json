@@ -3,7 +3,7 @@
     "type": "function",
     "function": {
       "name": "bash",
-      "description": "Run a bash command (bash -c) in the working directory. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default 120). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
+      "description": "Run a bash command (bash --noprofile --norc -c) in the working directory. Returns combined stdout+stderr and the exit code; the process group is killed after timeout_s seconds (default 120). For a job that should keep running, start it detached and log to a file: nohup CMD > LOG 2>&1 &  then read LOG later.",
       "parameters": {
         "type": "object",
         "properties": {

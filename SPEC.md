@@ -330,7 +330,7 @@ is never stripped, because it never enters one.
 | :------- | :------ | :---------- |
 | `TINYHAND_CONFIG` | — | Explicit path to `config.json` |
 | `TINYHAND_MODEL` | `default_model` | Model alias override (beaten by `-m`) |
-| `TINYHAND_SHELL` | `bash` | Shell binary for `bash` tool calls and `__exec` (`<shell> -c <command>`) |
+| `TINYHAND_SHELL` | `bash` | Shell binary for `bash` tool calls and `__exec` (bash runs with `--noprofile --norc -c`; other shells with `-c`) |
 | `TINYHAND_SANDBOX` | `0` | `1` enforces the embedded `nono` sandbox on bash calls (§14) |
 | `TINYHAND_NET` | `1` | `0` blocks network inside the sandbox (§14) |
 
@@ -371,7 +371,7 @@ is `prompts/environment.md`:
 <environment>
 cwd: {cwd}
 os: {os}
-shell: bash (commands run in bash -c)
+shell: bash (commands run in bash --noprofile --norc -c)
 date: {date}
 {git}transcript: {transcript}
 skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md
@@ -478,7 +478,7 @@ An unknown tool name returns `unknown tool <name>`.
 
 `bash` runs a shell command for the model.
 
-* It runs as `<TINYHAND_SHELL|bash> -c <command>` in the session's cwd.
+* It runs as `<TINYHAND_SHELL|bash> --noprofile --norc -c <command>` in the session's cwd (other shells: `-c <command>`).
   stdin comes from `/dev/null`. It runs in its own process group.
 * Combined stdout+stderr are written to `<session dir>/out/<n>.txt`. The
   command is echoed into the file as `$ <command>` and stripped from the
@@ -957,7 +957,7 @@ A session-start script runs unsandboxed and gets `TINYHAND_SESSION_DIR`
 **How it works:** for each command, tinyhand starts a copy of itself
 (`tinyhand __exec --cwd <dir> --session-dir <dir> -- <command>`). The copy
 creates the private home, applies the rules, which can't be undone, then
-replaces itself with `bash -c <command>` (or `$TINYHAND_SHELL`).
+replaces itself with `bash --noprofile --norc -c <command>` (or `$TINYHAND_SHELL -c <command>` for other shells).
 
 **Failures:** exit 126 if the rules can't be built or applied; 127 if the
 shell can't start. If `TINYHAND_SANDBOX=1` is set but tinyhand was built

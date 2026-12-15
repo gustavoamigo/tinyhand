@@ -1662,7 +1662,32 @@ pub fn truncate_middle(text: &str, limit: usize, full_path: Option<&str>) -> Str
     format!("{head_s}\n…[{removed} chars truncated{where_}]…\n{tail_s}")
 }
 
-/// Run `command` with `bash -c` in `cwd`, writing combined output to
+/// Build the argument list for running `command` with the configured shell.
+///
+/// When the shell is bash (the basename of `TINYHAND_SHELL`, default `bash`),
+/// passes `--noprofile --norc -c` so that bash does not read startup files
+/// (`~/.bashrc`, `~/.bash_profile`, `/etc/bash.bashrc`). This prevents
+/// banners or other output from startup scripts from appearing in tool
+/// results. Any other shell gets `-c` only, because `--norc` is not valid
+/// there.
+pub fn shell_command_args(shell: &str, command: &str) -> Vec<String> {
+    let basename = std::path::Path::new(shell)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| shell.to_string());
+    if basename == "bash" {
+        vec![
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            command.into(),
+        ]
+    } else {
+        vec!["-c".into(), command.into()]
+    }
+}
+
+/// Run `command` with `bash --noprofile --norc -c` in `cwd`, writing combined output to
 /// `outfile`, killing the process group after `timeout_s`. When
 /// `opts.sandbox` is set, self-re-execs `tinyhand __exec` so the command
 /// runs under the nono capability sandbox (M3).
@@ -1693,7 +1718,9 @@ pub fn exec_bash(
         c
     } else {
         let mut c = Command::new(&shell);
-        c.arg("-c").arg(command);
+        for arg in shell_command_args(&shell, command) {
+            c.arg(arg);
+        }
         for (k, v) in opts.env {
             c.env(k, v);
         }
@@ -3994,7 +4021,7 @@ mod tests {
             let block = environment_block(&dir, &dir.join("s.jsonl"), "do the task", None, "", &[]);
             assert!(block.starts_with("<context>\n<environment>\ncwd: "), "{block}");
             assert!(block.contains("os: "), "{block}");
-            assert!(block.contains("shell: bash (commands run in bash -c)\n"), "{block}");
+            assert!(block.contains("shell: bash (commands run in bash --noprofile --norc -c)\n"), "{block}");
             assert!(block.contains("date: "), "{block}");
             assert!(block.contains("transcript: "), "{block}");
             assert!(block.contains(&format!("{SKILLS_LINE}\n")), "{block}");
@@ -4194,7 +4221,7 @@ mod tests {
             // No mcp config either: the line is out, skills line directly
             // followed by </environment>.
             let expected = format!(
-                "<context>\n<environment>\ncwd: {}\nos: {}\nshell: bash (commands run in bash -c)\n\
+                "<context>\n<environment>\ncwd: {}\nos: {}\nshell: bash (commands run in bash --noprofile --norc -c)\n\
                  date: {}\ntranscript: {}\n\
                  skills: .agents/skills/*/SKILL.md and ~/.agents/skills/*/SKILL.md\n\
                  </environment>\n</context>\n\ndo the task\n",
@@ -4696,6 +4723,79 @@ mod tests {
                 assert_eq!(formatted, "[killed after 1s timeout]");
             }
             BashOutcome::Cancelled => panic!("should be killed, not cancelled"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_command_args_bash_gets_noprofile_norc() {
+        // Plain "bash" gets --noprofile --norc -c.
+        let args = shell_command_args("bash", "echo hi");
+        assert_eq!(args, vec!["--noprofile", "--norc", "-c", "echo hi"]);
+        // A path ending in /bash also gets the flags.
+        let args = shell_command_args("/usr/bin/bash", "ls");
+        assert_eq!(args, vec!["--noprofile", "--norc", "-c", "ls"]);
+        // Another shell gets -c only.
+        let args = shell_command_args("zsh", "pwd");
+        assert_eq!(args, vec!["-c", "pwd"]);
+        // A path to another shell also gets -c only.
+        let args = shell_command_args("/bin/sh", "pwd");
+        assert_eq!(args, vec!["-c", "pwd"]);
+    }
+
+    #[test]
+    fn exec_bash_skips_bashrc_when_ssh_client_set() {
+        // When SSH_CLIENT is set and SHLVL is unset or 0, bash's "run by sshd"
+        // rule makes `bash -c` read ~/.bashrc. With --noprofile --norc, that
+        // should not happen. This test verifies the marker from .bashrc and
+        // .bash_profile is absent from the output.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("th-bashrc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Write .bashrc and .bash_profile that each print a marker.
+        std::fs::write(dir.join(".bashrc"), "echo BASHRC_MARKER\n").unwrap();
+        std::fs::write(dir.join(".bash_profile"), "echo BASH_PROFILE_MARKER\n").unwrap();
+        let outfile = dir.join("out/1.txt");
+        let cancel = AtomicBool::new(false);
+        let slot = Mutex::new(None);
+        // Save old env vars.
+        let old_home = std::env::var_os("HOME");
+        let old_ssh_client = std::env::var_os("SSH_CLIENT");
+        let old_shlvl = std::env::var_os("SHLVL");
+        // Set SSH_CLIENT, remove SHLVL, set HOME to the temp dir.
+        std::env::set_var("SSH_CLIENT", "1.2.3.4 5.6.7.8 9000");
+        std::env::remove_var("SHLVL");
+        std::env::set_var("HOME", &dir);
+        let outcome = exec_bash(
+            &dir,
+            "echo COMMAND_OUTPUT",
+            120,
+            &outfile,
+            BashOptions { sandbox: false, strip_env: &[], env: &[], session_dir: None, cancel: &cancel, child_slot: &slot },
+        ).unwrap();
+        // Restore env vars.
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match old_ssh_client {
+            Some(v) => std::env::set_var("SSH_CLIENT", v),
+            None => std::env::remove_var("SSH_CLIENT"),
+        }
+        match old_shlvl {
+            Some(v) => std::env::set_var("SHLVL", v),
+            None => std::env::remove_var("SHLVL"),
+        }
+        match outcome {
+            BashOutcome::Done(r) => {
+                // The command's own output should be there.
+                assert!(r.output.contains("COMMAND_OUTPUT"), "command output missing: {}", r.output);
+                // The markers from .bashrc and .bash_profile should NOT be there.
+                assert!(!r.output.contains("BASHRC_MARKER"), ".bashrc marker leaked: {}", r.output);
+                assert!(!r.output.contains("BASH_PROFILE_MARKER"), ".bash_profile marker leaked: {}", r.output);
+            }
+            BashOutcome::Cancelled => panic!("should not be cancelled"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

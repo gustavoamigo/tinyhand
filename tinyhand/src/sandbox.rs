@@ -3,7 +3,7 @@
 //! The parent `tinyhand` process stays unsandboxed (it needs API
 //! credentials and LLM network access). Sandboxed bash commands run in a
 //! fresh `tinyhand __exec` child that applies a Landlock/Seatbelt
-//! capability set irreversibly, then replaces itself with `bash -c`.
+//! capability set irreversibly, then replaces itself with `bash --noprofile --norc -c` (or `$TINYHAND_SHELL -c` for other shells).
 
 use std::path::Path;
 #[cfg(sandbox_available)]
@@ -139,7 +139,7 @@ pub fn build_capabilities(cwd: &Path, private_home: Option<&Path>) -> nono::Resu
     Ok(caps)
 }
 
-/// Apply the sandbox and replace this process with `bash -c <command>`.
+/// Apply the sandbox and replace this process with `bash --noprofile --norc -c <command>` (or `$TINYHAND_SHELL -c <command>` for other shells).
 /// Never returns.
 ///
 /// When a session dir is given, the command gets a private home:
@@ -202,9 +202,9 @@ pub fn run_exec(cwd: &Path, _session_dir: Option<&Path>, command: &str) -> ! {
 fn exec_shell(cwd: &Path, command: &str) -> ! {
     use std::os::unix::process::CommandExt;
     let shell = std::env::var("TINYHAND_SHELL").unwrap_or_else(|_| "bash".into());
+    let args = crate::agent::shell_command_args(&shell, command);
     let err = std::process::Command::new(&shell)
-        .arg("-c")
-        .arg(command)
+        .args(&args)
         .current_dir(cwd)
         .exec();
     eprintln!("tinyhand __exec: failed to exec {shell}: {err}");
